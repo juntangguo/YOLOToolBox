@@ -82,6 +82,12 @@ excludes = [
     "tkinter", "IPython", "jupyter", "notebook", "nbformat",
     "pytest", "sphinx", "docutils", "tensorboard", "seaborn",
     "scipy", "sklearn", "onnx", "onnxruntime", "openvino",
+    # polars：ultralytics 把它列为依赖，且在 to_df / to_csv / plot_labels /
+    # plot_results / benchmark / read_results_csv 里有**函数内 `import polars`**
+    # ——PyInstaller 的静态分析连函数内导入也会收集，于是把 polars 和它带出的
+    # `_polars_runtime_32`（单包 179MB）整个打进来。这些函数本程序一个都不走
+    # （训练页已删除），推理路径完全用不到，排掉可省约 20% 体积。
+    "polars", "polars_runtime_32",
     # Qt 中未被使用的模块
     "PyQt6.QtQuick", "PyQt6.QtQml", "PyQt6.QtQuickWidgets",
     "PyQt6.QtMultimedia", "PyQt6.QtMultimediaWidgets",
@@ -90,7 +96,12 @@ excludes = [
     "PyQt6.QtSerialPort", "PyQt6.QtSql", "PyQt6.QtTest",
     "PyQt6.QtDesigner", "PyQt6.QtHelp", "PyQt6.QtUiTools",
     "PyQt6.QtCharts", "PyQt6.QtDataVisualization", "PyQt6.Qt3DCore",
+    "PyQt6.QtPdf", "PyQt6.QtPdfWidgets",
 ]
+# 注意：**不要**排除 torch.* / torchvision.* 的子模块。torchvision 的
+# __init__ 里有 `from torchvision import datasets, io, ...`，torch 也会在
+# 导入期引用若干子模块；排掉会直接 ImportError，而总共只能省十几 MB，
+# 收益远小于风险。
 
 a = Analysis(
     ["GUI.py"],

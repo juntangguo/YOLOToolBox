@@ -136,27 +136,61 @@ python GUI.py
 一键打包脚本 `build_release.py`（在打包环境 `yolo` 下执行）：
 
 ```bash
+# 单文件免安装 exe：dist/YOLOToolBox.exe + release/YOLOToolBox_win64_<日期>.exe
+python build_release.py --onefile
+
 # 文件夹绿色版：dist/YOLOToolBox/ + release/YOLOToolBox_win64_<日期>.zip
 python build_release.py
 
-# 单文件免安装 exe：dist/YOLOToolBox.exe + release/YOLOToolBox_win64_<日期>.exe
-python build_release.py --onefile
+# 只清理历史遗留的 *_stale_* 旧产物
+python build_release.py --purge-stale
 ```
+
+### 单文件版是怎么做到"启动快"的
+
+纯 PyInstaller 单文件 exe 每次启动都要把内置环境（约 890 MB、4700 多个文件）
+解压到 `%TEMP%`，启动要 60~70 秒，而且**每次启动都重来一遍**。本项目改成
+「自解压 + 缓存」：
+
+```
+[ 启动器 exe ][ 载荷 payload.zip ][ 40 字节页脚 ]
+```
+
+- 启动器本身很小（约 6.5 MB），秒级启动，源码在 `sfx/launcher.py`；
+- 只在本机**没有该版本缓存**时才把载荷解压到
+  `%LOCALAPPDATA%\YOLOToolBox\app\`，解压时显示进度条；
+  版本号 = 载荷内容摘要，**内容变了才重新解压**；
+- 之后每次启动直接运行缓存里的 `YOLOToolBox.exe`。
+
+因为程序目录固定，升级时**不会清掉**你的 `config\` 设置和自己放进来的模型
+文件。想彻底卸载，删掉 `%LOCALAPPDATA%\YOLOToolBox\` 即可。
+
+| | 文件夹绿色版 | 单文件 exe（自解压） |
+|---|---|---|
+| 产物 | 一个目录（约 891 MB）+ zip | 单个 exe（约 311 MB） |
+| 首次启动 | 10~30 秒 | 约 1 分钟（解压一次，带进度条） |
+| 之后启动 | 10~30 秒 | 10~30 秒（直接用缓存，不再解压） |
+| 适用 | 自己长期使用 | 发给别人、要求单文件 |
 
 两种模式共用 `YOLOToolBox.spec`，由环境变量 `YOLOBOX_ONEFILE` 切换
 （脚本会自动设置，无需手动传）。排错时可加 `YOLOBOX_CONSOLE=1` 保留控制台窗口。
 
-| | 文件夹绿色版 | 单文件 exe |
-|---|---|---|
-| 产物 | 一个目录（约 891 MB）+ zip | 单个 exe（约 311 MB） |
-| 启动速度 | 10~30 秒 | **约 1~2 分钟**（每次启动解压内置环境到临时目录） |
-| 适用 | 自己长期使用 | 发给别人、要求单文件 |
+单文件版还提供几个命令行开关：
+
+```bash
+YOLOToolBox.exe --sfx-info      # 查看内嵌载荷信息与缓存状态
+YOLOToolBox.exe --sfx-extract   # 只解压不启动
+YOLOToolBox.exe --sfx-reset     # 强制重新解压
+```
 
 自检打包结果：
 
 ```bash
 YOLOToolBox.exe --selftest selftest.txt   # 期望末尾 SELFTEST OK
 ```
+
+> 构建前脚本会清掉上次产物。文件数较多的目录（如 `dist/YOLOToolBox`）会改名成
+> `*_stale_<时间>` 而不是直接删除，事后用 `--purge-stale` 清理即可。
 
 ## 注意事项
 

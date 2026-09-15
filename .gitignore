@@ -12,6 +12,7 @@ env/
 build/
 dist/
 release/
+build_sfx/
 build_log.txt
 crash_log.txt
 selftest.txt

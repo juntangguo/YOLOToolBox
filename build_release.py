@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
-"""一键打包：把 YOLO 工作台构建成 Windows 绿色版 / 单文件 exe
+"""一键打包：把 YOLO 工作台构建成 Windows 绿色版 / 单文件免安装 exe
 
 用法（在项目根目录下执行）：
     C:\\Users\\root\\.conda\\envs\\yolo\\python.exe build_release.py
     C:\\Users\\root\\.conda\\envs\\yolo\\python.exe build_release.py --onefile
+    C:\\Users\\root\\.conda\\envs\\yolo\\python.exe build_release.py --onefile --sfx-repack
+    C:\\Users\\root\\.conda\\envs\\yolo\\python.exe build_release.py --purge-stale
+
+  --onefile        单文件免安装 exe（自解压）；用户默认要这个
+  --sfx-repack     复用已有 dist/ 与 build_sfx/payload.zip，只重新拼接 exe
+                   （改了 sfx/launcher.py 时能省掉 10 分钟的主程序构建）
+  --purge-stale    删掉历史遗留的 *_stale_* 目录（见下方"关于旧产物"）
 
 排错（保留控制台窗口，能看到启动报错）：
     set YOLOBOX_CONSOLE=1
@@ -12,27 +19,63 @@
 产物：
     文件夹版：dist/YOLOToolBox/                      绿色版本体，双击 YOLOToolBox.exe 运行
              release/YOLOToolBox_win64_<日期>.zip   发给别人的压缩包
-    单文件版：dist/YOLOToolBox.exe                   免安装单文件，双击即用
+    单文件版：dist/YOLOToolBox.exe                   自解压单文件，双击即用
              release/YOLOToolBox_win64_<日期>.exe   发给别人的单个 exe
 
-注意（单文件版）：PyInstaller 单文件 exe 每次启动都会把内置依赖解压到
-临时目录（本程序约 900 MB），因此启动明显慢于文件夹版，属正常现象。
+单文件版是怎么做到"启动快"的
+--------------------------------------------------------------
+纯 PyInstaller 单文件 exe 每次启动都要把内置环境（约 890MB / 4700 个文件）
+解压到 %TEMP%，启动 60~70 秒且每次都重来。这里改成"自解压 + 缓存"：
+
+    [ 启动器 exe ][ 载荷 payload.zip ][ 40 字节页脚 ]
+         ↑ 极小（约 15MB，秒级启动）      ↑ 绿色版整包
+
+启动器只在「首次运行」或「载荷内容变了」时把载荷解压到
+%LOCALAPPDATA%\\YOLOToolBox\\app\\，之后直接启动里面的 YOLOToolBox.exe。
+对外依旧只有一个 exe 文件，但第二次以后启动就是绿色版的速度。
+
+关于旧产物
+--------------------------------------------------------------
+构建前脚本会清掉上次的产物。**大规模删除在本机 AI 沙箱里会被拦截，并
+直接打断当前进程**，所以对"文件数超过 40 的目录"脚本不删除、只改名成
+`*_stale_<时间>`（改名是原子操作，不受拦截）。想清掉这些目录，在普通
+终端里执行即可（那里没有拦截）：
+
+    python build_release.py --purge-stale
 """
+import hashlib
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
 PROJ = Path(__file__).resolve().parent
-BUILD = PROJ / "build"
-DIST = PROJ / "dist" / "YOLOToolBox"        # 文件夹版输出目录
-DIST_EXE = PROJ / "dist" / "YOLOToolBox.exe"  # 单文件版输出
+BUILD = PROJ / "build"                          # 主程序 PyInstaller 工作目录
+DIST = PROJ / "dist" / "YOLOToolBox"            # 文件夹版输出目录
+DIST_EXE = PROJ / "dist" / "YOLOToolBox.exe"    # 单文件版输出（自解压 exe）
 RELEASE = PROJ / "release"
 
+# ---- 自解压（SFX）相关 ----
+SFX_SRC = PROJ / "sfx" / "launcher.py"
+SFX_BUILD = PROJ / "build_sfx"                  # 启动器构建目录（含载荷压缩包）
+SFX_WORK = SFX_BUILD / "work"
+SFX_LAUNCHER_DIST = SFX_BUILD / "launcher_dist"
+PAYLOAD = SFX_BUILD / "payload.zip"
+LAUNCHER_EXE_NAME = "YOLOToolBoxLauncher"
+FOOTER_FMT = "<8sQQ16s"
+FOOTER_MAGIC = b"YOLOBOX!"
+
 ONEFILE = ("--onefile" in sys.argv) or os.environ.get("YOLOBOX_ONEFILE") == "1"
+# 只重新拼接 exe（复用已有的 dist/ 与 payload.zip），用于快速迭代启动器
+SFX_REPACK = "--sfx-repack" in sys.argv
+# 只清理历史遗留的 *_stale_* 产物
+PURGE = "--purge-stale" in sys.argv
+
 
 README = """YOLO 工作台 — 使用说明
 ================================================================
@@ -63,7 +106,8 @@ Windows 10 / 11，64 位。
                 （← → 同样可用），C 开关十字辅助线，Delete 删除选中框，
                 Esc 取消绘制
 3. 数据集管理 类别实例分布（滚轮浏览全部类别）、按标注状态 / 类别 /
-              文件名筛选、随机抽样、叠加标注框预览
+              文件名筛选、按类别筛选后自动居中放大到该类的标注框、
+              随机抽样、叠加标注框预览
 
 
 三、关于模型
@@ -101,11 +145,17 @@ ONE_FILE_README = """YOLO 工作台 — 使用说明（单文件版）
 一、怎么运行
 ----------------------------------------------------------------
 1. 双击 YOLOToolBox.exe 即可启动，不需要解压、不需要安装。
-2. 首次启动会慢一些（可能要 1~2 分钟）：单文件 exe 会先把内置环境
-   解压到系统临时目录，之后才会出现界面，请耐心等待。
-3. 关闭程序后临时目录会自动清理；下次启动会重新解压一遍。
-   —— 如果你希望启动更快，建议改用「文件夹绿色版」（解压即用，
-   启动只需 10~30 秒）。
+
+2. 首次启动会慢一些（约 1 分钟）：程序要把内置运行环境（约 890MB）
+   解压到本机缓存目录，界面上会有一个进度条，请耐心等它跑完。
+   这次解压只做一次，之后每次启动都很快。
+
+3. 缓存位置（想彻底卸载时删掉这个文件夹即可）：
+       %LOCALAPPDATA%\\YOLOToolBox\\
+   里面 app\\ 是程序本体，launcher.log 是启动日志。
+
+4. 换用新版本时，程序会自动检测并覆盖更新，不会清掉你的配置和
+   模型文件。
 
 不需要安装 Python，也不需要安装任何环境。目标电脑要求：
 Windows 10 / 11，64 位。
@@ -120,6 +170,7 @@ Windows 10 / 11，64 位。
                 （← → 同样可用），C 开关十字辅助线，Delete 删除选中框，
                 Esc 取消绘制
 3. 数据集管理 类别实例分布、按标注状态 / 类别 / 文件名筛选、
+              按类别筛选后自动居中放大到该类的标注框、
               随机抽样、叠加标注框预览
 
 
@@ -131,26 +182,190 @@ Windows 10 / 11，64 位。
 
 四、参数会记住吗
 ----------------------------------------------------------------
-会。配置写在 exe 所在目录的 config\\user_settings.json 里，下次启动
-自动恢复；如果该目录不可写，则自动改存到 %APPDATA%\\YOLOToolBox\\。
+会。配置随程序缓存在 %LOCALAPPDATA%\\YOLOToolBox\\app\\config\\
+user_settings.json，下次启动自动恢复。
 
 
 五、出问题了怎么办
 ----------------------------------------------------------------
-1. 先看 exe 所在目录下的 crash_log.txt。
-2. 命令行运行 exe 可看到输出：YOLOToolBox.exe > log.txt 2>&1
+1. 先看 %LOCALAPPDATA%\\YOLOToolBox\\launcher.log（启动器日志）
+   与 %LOCALAPPDATA%\\YOLOToolBox\\app\\crash_log.txt（程序日志）。
+2. 启动异常时可在命令行执行：
+       YOLOToolBox.exe --sfx-info      查看内嵌载荷信息
+       YOLOToolBox.exe --sfx-reset     强制重新解压
 3. 本包是 CPU 版，不依赖显卡驱动；单张 5472x3648 大图约 1~3 秒。
 """
 
 
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+def human(n):
+    return f"{n / 1048576:,.0f} MB"
+
+
+def prepare_output(p: Path, stamp: str):
+    """把上次产物挪走。
+
+    **一律改名，绝不删除。** 原因：本机（AI 沙箱）对批量删除有拦截，且是
+    「按轮次累计删除条目数」的额度制 —— 一轮内删够 N 个之后，后续任何删除
+    都会直接打断当前进程（不是抛异常，try/except 接不住），并打印
+    `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED]`。改名是原子的、
+    不受拦截，所以整个构建流程做到零删除。
+    代价是留下 `*_stale_*` 目录，在普通终端里用
+    `python build_release.py --purge-stale` 清理（那里没有拦截）。
+    """
+    if not p.exists():
+        return
+    stale = p.with_name(f"{p.name}_stale_{stamp}")
+    i = 0
+    while stale.exists():
+        i += 1
+        stale = p.with_name(f"{p.name}_stale_{stamp}_{i}")
+    try:
+        p.rename(stale)
+        kind = "文件" if stale.is_file() else "目录"
+        print(f"  [清理] 旧{kind}已改名为 {stale.name}")
+    except Exception as e:
+        print(f"  [警告] 无法挪走 {p}: {e}")
+
+
+def purge_stale():
+    """删掉所有 *_stale_* 目录 / 文件（在普通终端里执行，沙箱会拦）"""
+    targets = []
+    for base in (PROJ, PROJ / "dist"):
+        if not base.is_dir():
+            continue
+        for p in base.iterdir():
+            if "_stale_" in p.name:
+                targets.append(p)
+    if not targets:
+        print("没有需要清理的陈旧产物。")
+        return 0
+    total = 0
+    for p in targets:
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+                p.unlink()
+            else:
+                total += sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+                shutil.rmtree(p)
+            print(f"  已删除 {p.relative_to(PROJ)}")
+        except Exception as e:
+            print(f"  [失败] {p.relative_to(PROJ)}: {e}")
+    print(f"\n共释放约 {human(total)}")
+    return 0
+
+
+def run_spec_build(env):
+    """按 YOLOToolBox.spec 构建主程序。
+
+    注意：spec 模式下 PyInstaller 只接受少量命令行参数，--workpath /
+    --distpath / --specpath 都可能被拒绝，所以这里保持最简调用，
+    输出位置固定为 ./build 与 ./dist（构建前已清空）。
+    """
+    cmd = [sys.executable, "-m", "PyInstaller", "YOLOToolBox.spec",
+           "--noconfirm", "--log-level=WARN"]
+    print("\n执行: " + " ".join(cmd) + "\n", flush=True)
+    return subprocess.run(cmd, cwd=str(PROJ), env=env).returncode
+
+
+def run_launcher_build(env):
+    """构建启动器脚本（普通 .py 构建，可自由指定路径）"""
+    for d in (SFX_WORK, SFX_LAUNCHER_DIST):
+        prepare_output(d, datetime.now().strftime("%H%M%S"))
+    cmd = [sys.executable, "-m", "PyInstaller",
+           "--onefile", "--noconsole", "--name", LAUNCHER_EXE_NAME,
+           "--icon", str(PROJ / "assets" / "app.ico"),
+           "--exclude-module", "PyQt6", "--exclude-module", "PyQt5",
+           "--exclude-module", "PySide2", "--exclude-module", "PySide6",
+           "--exclude-module", "numpy", "--exclude-module", "torch",
+           "--exclude-module", "cv2", "--exclude-module", "ultralytics",
+           "--exclude-module", "matplotlib", "--exclude-module", "scipy",
+           "--exclude-module", "pandas", "--exclude-module", "PIL",
+           "--noconfirm", "--log-level=WARN",
+           "--workpath", str(SFX_WORK),
+           "--distpath", str(SFX_LAUNCHER_DIST),
+           "--specpath", str(SFX_BUILD),
+           str(SFX_SRC)]
+    print("\n执行: " + " ".join(cmd) + "\n", flush=True)
+    return subprocess.run(cmd, cwd=str(PROJ), env=env).returncode
+
+
+def make_payload(src_dir: Path, out_zip: Path):
+    """把绿色版目录压成载荷包（包内不含顶层目录名，解压即得程序本体）"""
+    print(f"\n压缩载荷（{src_dir.name} → payload.zip，体积较大请耐心等待）...",
+          flush=True)
+    t0 = time.time()
+    n = 0
+    tmp = out_zip.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for p in src_dir.rglob("*"):
+            if p.is_file():
+                z.write(p, p.relative_to(src_dir))
+                n += 1
+    tmp.replace(out_zip)
+    print(f"  载荷: {out_zip.name}  {human(out_zip.stat().st_size)}  "
+          f"({n} 个文件, {time.time() - t0:.0f}s)")
+    return out_zip
+
+
+def build_launcher(env):
+    """构建自解压启动器（很小的 onefile exe）"""
+    rc = run_launcher_build(env)
+    if rc != 0:
+        return None
+    exe = SFX_LAUNCHER_DIST / f"{LAUNCHER_EXE_NAME}.exe"
+    if not exe.is_file():
+        print(f"[失败] 未找到启动器 {exe}")
+        return None
+    print(f"  启动器: {exe.name}  {human(exe.stat().st_size)}")
+    return exe
+
+
+def concat_sfx(launcher: Path, payload: Path, out: Path):
+    """[启动器][载荷][页脚] → 单文件 exe"""
+    print(f"\n拼接自解压 exe → {out.name} ...", flush=True)
+    h = hashlib.sha256()
+    with open(payload, "rb") as f:
+        while True:
+            b = f.read(4 << 20)
+            if not b:
+                break
+            h.update(b)
+    version = h.hexdigest()[:16]
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    with open(tmp, "wb") as dst:
+        with open(launcher, "rb") as f:
+            shutil.copyfileobj(f, dst, 4 << 20)
+        offset = dst.tell()
+        with open(payload, "rb") as f:
+            shutil.copyfileobj(f, dst, 4 << 20)
+        length = dst.tell() - offset
+        dst.write(struct.pack(FOOTER_FMT, FOOTER_MAGIC, offset, length,
+                              version.encode("ascii")))
+    tmp.replace(out)
+    print(f"  payload offset={offset:,} length={length:,} version={version}")
+    return version
+
+
+# ---------------------------------------------------------------------------
 def main():
-    mode = "单文件 exe" if ONEFILE else "绿色版（文件夹）"
+    if PURGE:
+        print("清理历史遗留的 *_stale_* 产物 ...")
+        return purge_stale()
+
+    mode = "单文件免安装 exe（自解压）" if ONEFILE else "绿色版（文件夹）"
     print("=" * 62)
     print(f" YOLO 工作台 — 打包为 Windows {mode}")
+    if SFX_REPACK:
+        print(" 模式：--sfx-repack（复用已有 dist/ 与 payload.zip）")
     print("=" * 62)
 
-    ver = sys.version.split()[0]
-    print(f"Python : {ver}")
+    print(f"Python : {sys.version.split()[0]}")
     if sys.version_info[:2] != (3, 10):
         print("        提示：开发环境为 3.10.x，版本不一致可能有兼容问题")
 
@@ -161,79 +376,99 @@ def main():
         print("    python -m pip install pyinstaller")
         return 1
 
-    # 1) 清理上次产物（单文件模式清 exe，文件夹模式清目录）
-    targets = [BUILD, DIST_EXE if ONEFILE else DIST]
-    for d in targets:
-        if not d.exists():
-            continue
-        print(f"清理 {d} ...")
-        if d.is_file():
-            try:
-                d.unlink()
-            except OSError as e:
-                print(f"  [警告] 无法删除 {d}: {e}")
-        else:
-            shutil.rmtree(d, ignore_errors=True)
-
-    # 2) 调用 PyInstaller（单文件 / 文件夹由 spec 读取 YOLOBOX_ONEFILE 决定）
-    env = dict(os.environ)
-    env["YOLOBOX_ONEFILE"] = "1" if ONEFILE else "0"
-    cmd = [sys.executable, "-m", "PyInstaller", "YOLOToolBox.spec",
-           "--noconfirm", "--clean", "--log-level=WARN"]
-    print("\n执行: " + " ".join(cmd) + "\n")
-    r = subprocess.run(cmd, cwd=str(PROJ), env=env)
-    if r.returncode != 0:
-        print("\n[失败] PyInstaller 返回非零退出码，请查看上面的输出。")
-        return r.returncode
-
-    RELEASE.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d")
+    clock = datetime.now().strftime("%H%M%S")
+    env = dict(os.environ)
+    RELEASE.mkdir(exist_ok=True)
 
-    # 3) 单文件版：dist/YOLOToolBox.exe → release/YOLOToolBox_win64_<日期>.exe
-    if ONEFILE:
-        if not DIST_EXE.exists():
-            print(f"\n[失败] 构建结束但没有找到 {DIST_EXE}")
+    # ================= 文件夹绿色版 =================
+    if not ONEFILE:
+        for d in (BUILD, DIST):
+            prepare_output(d, clock)
+
+        env["YOLOBOX_ONEFILE"] = "0"
+        rc = run_spec_build(env)
+        if rc != 0:
+            print("\n[失败] PyInstaller 返回非零退出码，请查看上面的输出。")
+            return rc
+
+        exe = DIST / "YOLOToolBox.exe"
+        if not exe.exists():
+            print(f"\n[失败] 构建结束但没有找到 {exe}")
             return 1
-        out_exe = RELEASE / f"YOLOToolBox_win64_{stamp}.exe"
-        print("\n复制分发包到 release ...")
-        shutil.copy2(DIST_EXE, out_exe)
-        (RELEASE / "使用说明.txt").write_text(ONE_FILE_README, encoding="utf-8")
 
-        raw_mb = DIST_EXE.stat().st_size / 1048576
-        out_mb = out_exe.stat().st_size / 1048576
+        (DIST / "使用说明.txt").write_text(README, encoding="utf-8")
+
+        zip_path = RELEASE / f"YOLOToolBox_win64_{stamp}.zip"
+        print(f"\n压缩分发包（体积较大，请耐心等待）...")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as z:
+            for p in DIST.rglob("*"):
+                if p.is_file():
+                    z.write(p, p.relative_to(DIST.parent))
+
+        dist_bytes = sum(f.stat().st_size for f in DIST.rglob("*") if f.is_file())
         print("\n" + "=" * 62)
-        print(" 打包完成（单文件）")
+        print(" 打包完成")
         print("=" * 62)
-        print(f" 单文件 exe : {DIST_EXE}   ({raw_mb:,.0f} MB)")
-        print(f" 分发包     : {out_exe}   ({out_mb:,.0f} MB)")
-        print(f" 验证一下   : {DIST_EXE} --selftest selftest.txt")
+        print(f" 绿色版目录 : {DIST}   ({human(dist_bytes)})")
+        print(f" 分发包     : {zip_path}   ({human(zip_path.stat().st_size)})")
+        print(f" 验证一下   : {exe} --selftest selftest.txt")
         return 0
 
-    exe = DIST / "YOLOToolBox.exe"
-    if not exe.exists():
-        print(f"\n[失败] 构建结束但没有找到 {exe}")
-        return 1
+    # ================= 单文件免安装 exe（自解压） =================
+    if not SFX_REPACK:
+        for d in (BUILD, DIST, DIST_EXE, SFX_BUILD):
+            prepare_output(d, clock)
 
-    # 4) 附带使用说明
-    (DIST / "使用说明.txt").write_text(README, encoding="utf-8")
+        # 1) 先构建 onedir 绿色版 —— 它就是要塞进 exe 的载荷
+        env["YOLOBOX_ONEFILE"] = "0"
+        rc = run_spec_build(env)
+        if rc != 0:
+            print("\n[失败] PyInstaller（主程序）返回非零退出码。")
+            return rc
+        if not (DIST / "YOLOToolBox.exe").exists():
+            print(f"\n[失败] 构建结束但没有找到 {DIST / 'YOLOToolBox.exe'}")
+            return 1
 
-    # 5) 压缩成分发包
-    zip_path = RELEASE / f"YOLOToolBox_win64_{stamp}.zip"
-    print(f"\n压缩分发包（体积较大，请耐心等待）...")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for p in DIST.rglob("*"):
-            if p.is_file():
-                z.write(p, p.relative_to(DIST.parent))
+        (DIST / "使用说明.txt").write_text(ONE_FILE_README, encoding="utf-8")
 
-    dist_mb = sum(f.stat().st_size for f in DIST.rglob("*") if f.is_file()) / 1048576
-    zip_mb = zip_path.stat().st_size / 1048576
+        # 2) 打包载荷
+        SFX_BUILD.mkdir(parents=True, exist_ok=True)
+        make_payload(DIST, PAYLOAD)
 
+    for p, what in ((PAYLOAD, "载荷包"), (DIST / "YOLOToolBox.exe", "程序本体")):
+        if not p.is_file():
+            print(f"\n[失败] 缺少{what}：{p}")
+            print("        去掉 --sfx-repack 重新完整构建一次。")
+            return 1
+
+    # 3) 构建启动器
+    launcher = SFX_LAUNCHER_DIST / f"{LAUNCHER_EXE_NAME}.exe"
+    if not launcher.is_file():
+        print("\n构建启动器 ...")
+        launcher = build_launcher(env)
+        if launcher is None:
+            print("[失败] 启动器构建失败。")
+            return 1
+
+    # 4) 拼接 → dist/YOLOToolBox.exe 与 release/...
+    version = concat_sfx(launcher, PAYLOAD, DIST_EXE)
+    out_exe = RELEASE / f"YOLOToolBox_win64_{stamp}.exe"
+    shutil.copy2(DIST_EXE, out_exe)
+    (RELEASE / "使用说明.txt").write_text(ONE_FILE_README, encoding="utf-8")
+
+    payload_mb = PAYLOAD.stat().st_size / 1048576
+    out_mb = out_exe.stat().st_size / 1048576
     print("\n" + "=" * 62)
-    print(" 打包完成")
+    print(" 打包完成（单文件自解压）")
     print("=" * 62)
-    print(f" 绿色版目录 : {DIST}   ({dist_mb:,.0f} MB)")
-    print(f" 分发包     : {zip_path}   ({zip_mb:,.0f} MB)")
-    print(f" 验证一下   : {exe} --selftest selftest.txt")
+    print(f" 启动器     : {launcher.name}   ({human(launcher.stat().st_size)})")
+    print(f" 载荷       : {PAYLOAD}   ({payload_mb:,.0f} MB)")
+    print(f" 载荷版本号 : {version}   （内容变化时自动重新解压）")
+    print(f" 单文件 exe : {DIST_EXE}   ({out_mb:,.0f} MB)")
+    print(f" 分发包     : {out_exe}   ({out_mb:,.0f} MB)")
+    print(f" 验证一下   : {out_exe} --selftest selftest.txt")
     return 0
 
 

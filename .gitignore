@@ -1,0 +1,41 @@
+# ---------------- Python ----------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# ---------------- PyInstaller 构建产物 ----------------
+build/
+dist/
+release/
+build_log.txt
+crash_log.txt
+selftest.txt
+*.spec.bak
+
+# 重打包时把旧产物改名挪走的临时目录（如 YOLOToolBox_stale_093526/）
+*_stale_*/
+_stale_console_build/
+
+# ---------------- 本地运行时配置（含个人绝对路径，勿上传）----------------
+config/*.json
+!config/.gitkeep
+
+# ---------------- 本地工具状态（AI 记忆、临时脚本等）----------------
+.workbuddy/
+
+# ---------------- 开发期临时预览图 ----------------
+_ds_chart2.png
+_ds_preview2.png
+_overlay_preview.png
+
+# ---------------- 编辑器 / 系统 ----------------
+.idea/
+*.swp
+*.swo
+Thumbs.db
+desktop.ini

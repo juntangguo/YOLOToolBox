@@ -1,0 +1,1529 @@
+import cv2
+import numpy as np
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVBoxLayout,
+                             QHBoxLayout, QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
+                             QAbstractItemView, QLabel, QMessageBox, QWidget, QFileDialog,
+                             QSizePolicy, QStyledItemDelegate, QCompleter)
+from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
+from PyQt6.QtGui import QColor, QImage, QPixmap, QCursor, QPainter, QPen
+from .utils import cv_img_to_qt, imread_unicode
+from .settings import get_section, set_section
+from .dataset import read_txt_objects
+
+class ClassComboDelegate(QStyledItemDelegate):
+    """标注信息表「类别」列的下拉编辑委托（双击单元格可修改类别）"""
+
+    def __init__(self, parent, module):
+        super().__init__(parent)
+        self.module = module
+
+    def createEditor(self, parent, option, index):
+        editor = QComboBox(parent)
+        editor.addItems(self.module.classes)
+        current = index.data(Qt.ItemDataRole.DisplayRole)
+        if current:
+            editor.setCurrentText(current)
+        return editor
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
+
+
+class AnnotationModule:
+    def __init__(self, parent):
+        self.parent = parent
+        
+        # --- 核心状态 ---
+        self.drawing = False
+        self.boxes = []
+        self.current_image_path = None
+        self.image_list_data = []
+        self.classes = []
+
+        # --- 标注格式开关 ---
+        # 'xml' = VOC XML（像素坐标，name 写类别名）
+        # 'txt' = YOLO TXT（归一化坐标，每行 class_id cx cy w h）
+        self.annot_format = 'xml'
+        
+        # --- 优化1：缓存与未保存检测 ---
+        self.current_cv_img = None  # OpenCV 原图缓存
+        self.qt_pixmap = None       # Qt Pixmap 缓存 (用于绘图)
+        self.is_modified = False    # 是否有未保存的修改
+        self.last_selected_row = -1 # 用于取消切换时回滚
+        
+        # --- 优化3：缩放与平移参数 ---
+        self.scale_factor = 1.0     # 当前缩放倍率
+        self.offset = QPoint(0, 0)  # 视图偏移量 (x, y)
+        self.last_mouse_pos = QPoint() # 上一次鼠标位置 (用于拖拽)
+        self.panning = False        # 是否正在平移
+
+        # 绘图过程中的临时变量
+        self.start_point = None     # 绘图起点 (图像坐标)
+        self.current_box = None     # 正在绘制的框
+
+        # --- 新增：框编辑状态（选中 / 移动 / 缩放） ---
+        self.selected_box_index = -1  # 当前选中的框索引，-1 表示未选中
+        self.resize_handle = None     # 正在拖拽的调整手柄 (tl/tr/bl/br/t/b/l/r)
+        self.moving_box = False       # 是否正在移动选中的框
+        self.drag_start_img = None    # 拖拽开始时的鼠标图像坐标 (float)
+        self.drag_start_box = None    # 拖拽开始时的框快照
+        self.handle_size = 8          # 调整手柄尺寸 (屏幕像素)
+        self._updating_table = False  # 表格刷新标志（避免 itemChanged 误触发）
+
+        # --- 十字辅助线（labelImg 风格，贯穿整幅图像的横竖辅助线） ---
+        self.crosshair_on = True        # 是否显示十字辅助线
+        self.crosshair_screen = None    # 当前鼠标屏幕坐标 (QPointF)，None = 不在图上
+        # 预缩放位图缓存：鼠标每次移动都要重绘，避免每帧重采样 5472×3648 原图
+        self._scaled_pix = None         # 缓存的缩放后 QPixmap
+        self._scaled_key = None         # 缓存键 (缩放后宽, 高)
+        self._scaled_src = None         # 缓存对应的原始 QPixmap 对象
+
+    def init_ui(self, tab_annotate):
+        layout = tab_annotate.layout()
+        if not layout:
+            layout = QHBoxLayout(tab_annotate)
+
+        # --- 左侧控制面板 ---
+        controls_layout = QVBoxLayout()
+        controls_layout.setSpacing(10)
+
+        # 1. 数据集配置
+        dataset_group = QGroupBox("数据集配置")
+        dataset_form = QFormLayout()
+        self.dataset_dir_edit = QLineEdit()
+        self.dataset_dir_edit.setPlaceholderText("选择数据集目录")
+        btn_dataset = QPushButton("...")
+        btn_dataset.setFixedWidth(40)
+        btn_dataset.clicked.connect(self.select_dataset_dir)
+        dataset_layout = QHBoxLayout()
+        dataset_layout.addWidget(self.dataset_dir_edit)
+        dataset_layout.addWidget(btn_dataset)
+
+        self.classes_file_edit = QLineEdit()
+        self.classes_file_edit.setPlaceholderText("选择类别文件(.txt/.yaml)")
+        btn_classes = QPushButton("...")
+        btn_classes.setFixedWidth(40)
+        btn_classes.clicked.connect(self.select_classes_file)
+        classes_layout = QHBoxLayout()
+        classes_layout.addWidget(self.classes_file_edit)
+        classes_layout.addWidget(btn_classes)
+
+        self.btn_load_dataset = QPushButton("📂 加载数据集")
+        self.btn_load_dataset.clicked.connect(self.load_dataset)
+
+        # 标注格式开关：切换后按该格式重新扫描数据集，保存也写成对应格式
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(["📄 VOC XML（像素坐标）", "📝 YOLO TXT（归一化坐标）"])
+        self.format_combo.setToolTip(
+            "切换标注格式：\n"
+            "· VOC XML —— name 写类别名，bndbox 用像素坐标\n"
+            "· YOLO TXT —— 每行 class_id cx cy w h，归一化到 0~1\n"
+            "切换后会按新格式重新扫描数据集；保存时写成对应格式的文件。"
+        )
+        self.format_combo.currentIndexChanged.connect(self.on_annot_format_changed)
+
+        self.format_hint = QLabel("保存为同名 .xml")
+        self.format_hint.setStyleSheet("color: #999999; font-size: 11px;")
+
+        dataset_form.addRow("数据集目录:", dataset_layout)
+        dataset_form.addRow("类别文件:", classes_layout)
+        dataset_form.addRow("标注格式:", self.format_combo)
+        dataset_form.addRow("", self.format_hint)
+        dataset_form.addRow(self.btn_load_dataset)
+        dataset_group.setLayout(dataset_form)
+
+        # 2. 图像列表
+        img_list_group = QGroupBox("图像列表")
+        img_list_layout = QVBoxLayout()
+        self.image_list = QTableWidget()
+        self.image_list.setColumnCount(4)
+        self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量", "种类"])
+        self.image_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.image_list.verticalHeader().setVisible(False)
+        self.image_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.image_list.cellClicked.connect(self.on_image_list_clicked) # 修改事件绑定
+        img_list_layout.addWidget(self.image_list)
+        img_list_group.setLayout(img_list_layout)
+
+        # 3. 标注工具
+        annotate_tools_group = QGroupBox("标注工具")
+        annotate_tools_layout = QVBoxLayout()
+
+        self.class_combo = QComboBox()
+        self.class_combo.setEditable(True)
+        self.class_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.class_combo.lineEdit().setPlaceholderText("输入虫名快速定位…")
+        self.class_combo.lineEdit().setClearButtonEnabled(True)
+        # 即时过滤补全：子串匹配 + 大小写不敏感 + 输入即弹出候选
+        completer = QCompleter(self.class_combo.model(), self.class_combo)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.class_combo.setCompleter(completer)
+        annotate_tools_layout.addWidget(QLabel("目标类别:"))
+        annotate_tools_layout.addWidget(self.class_combo)
+
+        tools_btn_layout = QHBoxLayout()
+        self.btn_draw_box = QPushButton("📏 绘制框(W)")
+        self.btn_draw_box.setToolTip("进入/退出绘制模式，快捷键：W\nA / D 切换上一张、下一张")
+        self.btn_draw_box.setCheckable(True)
+        self.btn_draw_box.clicked.connect(self.enable_draw_box)
+        self.btn_delete_box = QPushButton("🗑️ 删除框")
+        self.btn_delete_box.clicked.connect(self.delete_selected_box)
+        self.btn_clear_all = QPushButton("🧹 清空所有")
+        self.btn_clear_all.clicked.connect(self.clear_all_boxes)
+        tools_btn_layout.addWidget(self.btn_draw_box)
+        tools_btn_layout.addWidget(self.btn_delete_box)
+        tools_btn_layout.addWidget(self.btn_clear_all)
+        annotate_tools_layout.addLayout(tools_btn_layout)
+
+        self.btn_save_annot = QPushButton("💾 保存标注 (Ctrl+S)")
+        self.btn_save_annot.setEnabled(False)
+        self.btn_save_annot.clicked.connect(self.save_annotation)
+        # 绑定快捷键
+        self.btn_save_annot.setShortcut("Ctrl+S")
+        
+        annotate_tools_layout.addWidget(self.btn_save_annot)
+        
+        # 添加复位视图按钮
+        self.btn_reset_view = QPushButton("🔄 复位视图")
+        self.btn_reset_view.clicked.connect(self.reset_view_fit)
+        annotate_tools_layout.addWidget(self.btn_reset_view)
+
+        # 十字辅助线开关（labelImg 风格，贯穿整幅图像，便于精准贴边）
+        self.btn_crosshair = QPushButton("✛ 十字辅助线 (C)")
+        self.btn_crosshair.setCheckable(True)
+        self.btn_crosshair.setChecked(True)
+        self.btn_crosshair.setToolTip(
+            "开启后鼠标在图像上移动时显示贯穿整幅图像的十字辅助线（labelImg 风格），\n"
+            "方便把框边精准对齐虫体边缘。快捷键：C"
+        )
+        self.btn_crosshair.toggled.connect(self.toggle_crosshair)
+        annotate_tools_layout.addWidget(self.btn_crosshair)
+
+        annotate_tools_group.setLayout(annotate_tools_layout)
+
+        # 4. 标注信息
+        annot_info_group = QGroupBox("标注信息")
+        annot_info_layout = QVBoxLayout()
+        self.annot_info_table = QTableWidget()
+        self.annot_info_table.setColumnCount(5)
+        self.annot_info_table.setHorizontalHeaderLabels(["类别", "x1", "y1", "x2", "y2"])
+        self.annot_info_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.annot_info_table.verticalHeader().setVisible(False)
+        self.annot_info_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        # 类别列使用下拉框编辑（双击单元格可修改类别）
+        self.annot_info_table.setItemDelegateForColumn(0, ClassComboDelegate(self.annot_info_table, self))
+        self.annot_info_table.itemChanged.connect(self.on_annot_info_item_changed)
+        annot_info_layout.addWidget(self.annot_info_table)
+        annot_info_group.setLayout(annot_info_layout)
+
+        controls_layout.addWidget(dataset_group)
+        controls_layout.addWidget(img_list_group)
+        controls_layout.addWidget(annotate_tools_group)
+        controls_layout.addWidget(annot_info_group)
+
+        # 左侧容器
+        left_widget = self.parent.findChild(QWidget, "annotate_left_widget")
+        if not left_widget:
+            left_widget = QWidget()
+            left_widget.setObjectName("annotate_left_widget")
+            left_widget.setLayout(controls_layout)
+            left_widget.setFixedWidth(350)
+            layout.addWidget(left_widget)
+        else:
+             # 如果重复初始化，清空旧布局重建
+            left_layout = left_widget.layout()
+            while left_layout.count() > 0:
+                item = left_layout.takeAt(0)
+                if item.widget(): item.widget().deleteLater()
+            left_layout.addWidget(dataset_group)
+            left_layout.addWidget(img_list_group)
+            left_layout.addWidget(annotate_tools_group)
+            left_layout.addWidget(annot_info_group)
+
+        # --- 右侧标注区域 ---
+        annotate_layout = self.parent.findChild(QVBoxLayout, "annotate_display_layout")
+        if not annotate_layout:
+            annotate_layout = QVBoxLayout()
+            annotate_layout.setObjectName("annotate_display_layout")
+
+            # 图像显示 Label
+            self.annotate_image_label = QLabel("请加载数据集\n(滚轮缩放，右键拖拽)")
+            self.annotate_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.annotate_image_label.setStyleSheet("background-color: #2b2b2b; border: 2px solid #555; border-radius: 4px;")
+            
+            # 开启鼠标追踪
+            self.annotate_image_label.setMouseTracking(True)
+            # 允许获取键盘焦点（支持 W 绘制 / A、D 翻页 / Delete 删除等快捷键）
+            self.annotate_image_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            
+            # 绑定事件 (使用 Monkey Patching 方式覆盖 Label 的事件)
+            self.annotate_image_label.mousePressEvent = self.on_mouse_press
+            self.annotate_image_label.mouseMoveEvent = self.on_mouse_move
+            self.annotate_image_label.mouseReleaseEvent = self.on_mouse_release
+            self.annotate_image_label.leaveEvent = self.on_mouse_leave
+            self.annotate_image_label.wheelEvent = self.on_wheel_event
+            self.annotate_image_label.keyPressEvent = self.on_key_press
+            # 需要在 Label 上重绘时触发 (例如 Resize)
+            self.annotate_image_label.paintEvent = self.on_paint_event 
+
+            # 设置图像标签的尺寸策略
+            self.annotate_image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            annotate_layout.addWidget(self.annotate_image_label)
+
+            # 状态栏
+            status_layout = QHBoxLayout()
+            self.status_label = QLabel("就绪")
+            self.status_label.setStyleSheet("color: #00bcd4; font-weight: bold; border: 1px solid #444; border-radius: 3px; padding: 2px 8px; background-color: rgba(50, 50, 50, 0.8);")
+            self.status_label.setContentsMargins(0, 5, 0, 5)  # 减少上下边距
+            status_layout.addWidget(self.status_label)
+            status_layout.addStretch()
+            status_layout.setContentsMargins(0, 0, 0, 0)  # 移除布局边距
+            
+            # 将状态栏添加到布局并设置靠下对齐
+            annotate_layout.addLayout(status_layout)
+            annotate_layout.setAlignment(status_layout, Qt.AlignmentFlag.AlignBottom)
+            
+            # 为整个标注区域添加边框
+            annotate_layout.setContentsMargins(5, 5, 5, 5)
+            annotate_widget = QWidget()
+            annotate_widget.setObjectName("annotate_widget")
+            annotate_widget.setLayout(annotate_layout)
+            annotate_widget.setStyleSheet("border: 2px solid #666; border-radius: 6px; background-color: #222;")
+            layout.addWidget(annotate_widget)
+        else:
+            # 查找并重置现有组件
+            # 如果annotate_layout是嵌套在annotate_widget中的情况
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                if isinstance(item.widget(), QWidget) and item.widget().objectName() == "annotate_widget":
+                    annotate_widget = item.widget()
+                    inner_annotate_layout = annotate_widget.layout()
+                    for j in range(inner_annotate_layout.count()):
+                        inner_item = inner_annotate_layout.itemAt(j)
+                        if inner_item.widget() and isinstance(inner_item.widget(), QLabel):
+                            if not getattr(self, 'annotate_image_label', None):
+                                self.annotate_image_label = inner_item.widget()
+                            elif not getattr(self, 'status_label', None):
+                                self.status_label = inner_item.widget()
+                    break
+            
+            # 重新应用事件绑定
+            if hasattr(self, 'annotate_image_label'):
+                self.annotate_image_label.setMouseTracking(True)
+                self.annotate_image_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                self.annotate_image_label.mousePressEvent = self.on_mouse_press
+                self.annotate_image_label.mouseMoveEvent = self.on_mouse_move
+                self.annotate_image_label.mouseReleaseEvent = self.on_mouse_release
+                self.annotate_image_label.leaveEvent = self.on_mouse_leave
+                self.annotate_image_label.wheelEvent = self.on_wheel_event
+                self.annotate_image_label.keyPressEvent = self.on_key_press
+                self.annotate_image_label.paintEvent = self.on_paint_event
+
+        # 恢复上次的数据集目录 / 类别文件（延迟扫描，避免阻塞窗口首帧）
+        self._restore_settings()
+
+    # ================= 参数持久化 =================
+
+    def _restore_settings(self):
+        """从本地配置恢复上次的数据集目录、类别文件与标注格式"""
+        s = get_section("annotation")
+
+        # 标注格式（即使没有其它设置也要先把提示文案刷对）
+        if (s.get("annot_format") or "xml").lower() == 'txt':
+            self.annot_format = 'txt'
+            self.format_combo.blockSignals(True)
+            self.format_combo.setCurrentIndex(1)
+            self.format_combo.blockSignals(False)
+        self._update_format_hint()
+
+        # 十字辅助线开关（默认开启）
+        if hasattr(self, 'btn_crosshair'):
+            self.crosshair_on = bool(s.get("crosshair", True))
+            self.btn_crosshair.blockSignals(True)
+            self.btn_crosshair.setChecked(self.crosshair_on)
+            self.btn_crosshair.blockSignals(False)
+
+        if not s:
+            return
+        ds = (s.get("dataset_dir") or "").strip()
+        cf = (s.get("classes_file") or "").strip()
+
+        if ds:
+            self.dataset_dir_edit.setText(ds)
+        if cf and Path(cf).exists():
+            self.classes_file_edit.setText(cf)
+            self.load_classes(cf)
+
+        # 延迟到事件循环启动后再扫描数据集目录，避免拖慢启动
+        if ds and Path(ds).is_dir():
+            QTimer.singleShot(400, self._restore_dataset)
+
+    def _restore_dataset(self):
+        """启动后自动重载上次的数据集，并定位到上次编辑的那张图"""
+        # 必须先取值：load_dataset() 会把 current_image_path 归零并回写配置
+        last = get_section("annotation").get("last_image")
+        try:
+            self.load_dataset()
+        except Exception as e:
+            print(f"[settings] 恢复数据集失败: {e}")
+            return
+
+        if not last:
+            return
+        for i, data in enumerate(self.image_list_data):
+            if data['path'] == last:
+                self.image_list.selectRow(i)
+                try:
+                    self.load_image_data(i)
+                except Exception as e:
+                    print(f"[settings] 恢复上次图片失败: {e}")
+                break
+
+    def save_settings(self):
+        """记住数据集目录 / 类别文件 / 标注格式 / 十字辅助线 / 上次编辑的图片"""
+        try:
+            set_section("annotation", {
+                "dataset_dir": self.dataset_dir_edit.text(),
+                "classes_file": self.classes_file_edit.text(),
+                "annot_format": self.annot_format,
+                "crosshair": self.crosshair_on,
+                "last_image": self.current_image_path or "",
+            })
+        except Exception as e:
+            print(f"[settings] 保存标注配置失败: {e}")
+
+    # ================= 标注格式切换（XML / TXT） =================
+
+    def _update_format_hint(self):
+        """同步格式提示文案"""
+        if not hasattr(self, 'format_hint'):
+            return
+        if self.annot_format == 'txt':
+            self.format_hint.setText("保存为同名 .txt（需先加载类别文件）")
+        else:
+            self.format_hint.setText("保存为同名 .xml")
+
+    def on_annot_format_changed(self, index):
+        """切换 VOC XML / YOLO TXT 标注格式
+
+        切换后按新格式重新扫描数据集：列表的「已标注 / 数量 / 种类」
+        都会换成新格式的统计结果，保存也写成新格式的文件。
+        """
+        fmt = 'txt' if index == 1 else 'xml'
+        if fmt == self.annot_format:
+            return
+
+        # 先处理当前格式下的未保存改动（选「是」会按旧格式保存）
+        if not self.check_unsaved_changes():
+            # 用户取消 -> 下拉框回滚到原格式
+            self.format_combo.blockSignals(True)
+            self.format_combo.setCurrentIndex(0 if self.annot_format == 'xml' else 1)
+            self.format_combo.blockSignals(False)
+            return
+
+        self.annot_format = fmt
+        self._update_format_hint()
+        set_section("annotation", {"annot_format": fmt})
+
+        if self.dataset_dir_edit.text():
+            self.load_dataset()   # 按新格式重新扫描并刷新列表
+        else:
+            name = "YOLO TXT" if fmt == 'txt' else "VOC XML"
+            self.status_label.setText(f"已切换到 {name} 模式")
+
+    # ================= 辅助逻辑 =================
+
+
+    def select_dataset_dir(self):
+        dir_path = QFileDialog.getExistingDirectory(self.parent, "选择数据集目录")
+        if dir_path:
+            self.dataset_dir_edit.setText(dir_path)
+            # 自动寻找 yaml
+            import yaml
+            dataset_path = Path(dir_path)
+            yaml_files = list(dataset_path.rglob("*.yaml")) + list(dataset_path.rglob("*.yml"))
+            for yf in yaml_files:
+                try:
+                    with open(yf, 'r', encoding='utf-8') as f:
+                        data = yaml.safe_load(f)
+                        if 'names' in data:
+                            self.classes_file_edit.setText(str(yf))
+                            self.load_classes(str(yf))
+                            break
+                except: continue
+
+    def select_classes_file(self):
+        fname, _ = QFileDialog.getOpenFileName(self.parent, "选择类别文件", ".", "配置文件 (*.txt *.yaml *.yml)")
+        if fname:
+            self.classes_file_edit.setText(fname)
+            self.load_classes(fname)
+
+    def load_classes(self, file_path):
+        try:
+            file_ext = Path(file_path).suffix.lower()
+            if file_ext in ['.yaml', '.yml']:
+                import yaml
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    data = yaml.safe_load(f)
+                if 'names' in data:
+                    names = data['names']
+                    if isinstance(names, list):
+                        self.classes = [str(n) for n in names]
+                    elif isinstance(names, dict):
+                        self.classes = [str(names[k]) for k in sorted(names.keys())]
+            else:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    self.classes = [line.strip() for line in f if line.strip()]
+            
+            self.class_combo.clear()
+            self.class_combo.addItems(self.classes)
+            self.status_label.setText(f"已加载 {len(self.classes)} 个类别")
+        except Exception as e:
+            QMessageBox.critical(self.parent, "错误", f"加载类别失败: {e}")
+
+    def _resolve_class_name(self, raw):
+        """归一化类别名：若为纯数字且类别表已加载且索引合法，自动回译为 self.classes[idx] 对应的中文名；
+        否则返回原字符串。空字符串原样返回。"""
+        s = (raw or '').strip()
+        if s.isdigit() and self.classes and int(s) < len(self.classes):
+            return self.classes[int(s)]
+        return s
+
+    def _ensure_class(self, name):
+        """确保类别名存在于 self.classes 与类别下拉框中，返回其索引（不存在则自动追加）"""
+        name = str(name).strip()
+        if not name:
+            return 0 if self.classes else -1
+        if name in self.classes:
+            return self.classes.index(name)
+        self.classes.append(name)
+        self.class_combo.blockSignals(True)
+        self.class_combo.addItem(name)
+        self.class_combo.blockSignals(False)
+        return len(self.classes) - 1
+
+    @staticmethod
+    def _label_path_for(img_path, fmt):
+        """按指定格式定位已有标注文件：同目录同名 -> images/labels 兄弟目录。
+
+        找不到返回 None（不回退到另一种格式，否则「格式开关」就没有意义了）。
+        """
+        suffix = '.xml' if fmt == 'xml' else '.txt'
+        cand = img_path.with_suffix(suffix)
+        if cand.is_file():
+            return cand
+        parts = img_path.parts
+        if 'images' in parts:
+            idx = len(parts) - 1 - parts[::-1].index('images')
+            cand = Path(*parts[:idx], 'labels', *parts[idx + 1:]).with_suffix(suffix)
+            if cand.is_file():
+                return cand
+        return None
+
+    def _count_txt_labels(self, txt_path):
+        """轻量统计 YOLO txt：返回 (实例数, 类别名集合)，不读图片所以很快"""
+        names = set()
+        count = 0
+        try:
+            text = Path(txt_path).read_text(encoding='utf-8', errors='ignore')
+        except Exception:
+            return 0, names
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            try:
+                cid = int(float(parts[0]))
+            except ValueError:
+                continue
+            count += 1
+            names.add(self.classes[cid] if 0 <= cid < len(self.classes) else f"类#{cid}")
+        return count, names
+
+    def load_dataset(self):
+        dataset_dir = self.dataset_dir_edit.text()
+        if not dataset_dir: return
+
+        path = Path(dataset_dir)
+        img_exts = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff'}
+        img_files = sorted([p for p in path.rglob("*") if p.suffix.lower() in img_exts])
+        
+        self.image_list_data = []
+        for img_path in img_files:
+            # 按当前格式定位标注文件（同目录同名 -> images/labels 兄弟目录）
+            label_path = self._label_path_for(img_path, self.annot_format)
+
+            annot_count = 0
+            has_annot = False
+            label_types = set()
+
+            if label_path:
+                if self.annot_format == 'txt':
+                    # TXT 只统计行数与类别，不必读图片（读尺寸会让扫描变很慢）
+                    annot_count, label_types = self._count_txt_labels(label_path)
+                    has_annot = annot_count > 0
+                else:
+                    has_annot = True
+                    try:
+                        root = ET.parse(str(label_path)).getroot()
+                        for obj in root.findall('object'):
+                            name_el = obj.find('name')
+                            if name_el is None or not (name_el.text or '').strip():
+                                continue
+                            annot_count += 1
+                            label_types.add(self._resolve_class_name(name_el.text))
+                    except Exception:
+                        has_annot = False
+                        annot_count = 0
+            
+            self.image_list_data.append({
+                'path': str(img_path),
+                'name': img_path.name,
+                'has_annotation': has_annot,
+                'annot_count': annot_count,
+                'label_types': list(label_types),
+                'label_path': str(label_path) if label_path else None
+            })
+
+        self.update_image_list_ui()
+        self.last_selected_row = -1
+        self.current_image_path = None
+        self.boxes = []
+        self.is_modified = False
+        self.qt_pixmap = None
+        self._scaled_pix = None
+        self._scaled_key = None
+        self._scaled_src = None
+        self.crosshair_screen = None
+        self.annotate_image_label.update() # 触发重绘
+        self.annotate_image_label.setFocus()
+        self._update_dataset_status()
+        self.save_settings()  # 记住当前数据集
+
+    def _update_dataset_status(self):
+        """状态栏显示当前格式下的扫描结果（一张都没找到时给出明确提示，避免误以为数据丢了）"""
+        total = len(self.image_list_data)
+        found = sum(1 for d in self.image_list_data if d['has_annotation'])
+        fmt_name = "YOLO TXT" if self.annot_format == 'txt' else "VOC XML"
+        if total and found == 0:
+            self.status_label.setText(
+                f"{fmt_name} 模式：{total} 张图均未找到 .{self.annot_format} 标注"
+            )
+        else:
+            self.status_label.setText(
+                f"{fmt_name} 模式：共 {total} 张图，{found} 张有标注"
+            )
+
+    def update_image_list_ui(self):
+        self.image_list.setRowCount(len(self.image_list_data))
+        for i, data in enumerate(self.image_list_data):
+            self.image_list.setItem(i, 0, QTableWidgetItem(data['name']))
+            item_status = QTableWidgetItem("是" if data['has_annotation'] else "否")
+            item_status.setForeground(QColor("#4caf50") if data['has_annotation'] else QColor("#ff9800"))
+            item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.image_list.setItem(i, 1, item_status)
+            self.image_list.setItem(i, 2, QTableWidgetItem(str(data['annot_count'])))
+            self.image_list.setItem(i, 3, QTableWidgetItem(",".join(data['label_types'])))
+
+    # ================= 优化2：切换图片与未保存检测 =================
+
+    def check_unsaved_changes(self):
+        """检查是否有未保存的修改"""
+        if self.is_modified:
+            reply = QMessageBox.question(
+                self.parent, "未保存的更改", 
+                "当前图片有未保存的标注，是否保存？\n(选择'否'将丢弃更改，'取消'将留在当前图片)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.save_annotation()
+                return True
+            elif reply == QMessageBox.StandardButton.No:
+                return True # 允许切换，不保存
+            else:
+                return False # 取消切换
+        return True
+
+    def on_image_list_clicked(self, row, column):
+        # 如果点击的是当前行，不做处理
+        if row == self.last_selected_row:
+            return
+
+        # 检查未保存
+        if not self.check_unsaved_changes():
+            # 恢复选中状态到上一行
+            if self.last_selected_row != -1:
+                self.image_list.selectRow(self.last_selected_row)
+            else:
+                self.image_list.clearSelection()
+            return
+
+        self.load_image_data(row)
+
+    def _load_xml_boxes(self, label_path):
+        """读取 VOC XML -> self.boxes（像素坐标）"""
+        try:
+            root = ET.parse(label_path).getroot()
+            for obj in root.findall('object'):
+                name_el = obj.find('name')
+                bnd = obj.find('bndbox')
+                if name_el is None or bnd is None:
+                    continue
+                name = self._resolve_class_name(name_el.text)
+                if not name:
+                    continue
+                x1, x2 = sorted((int(float(bnd.findtext('xmin', '0') or 0)),
+                                 int(float(bnd.findtext('xmax', '0') or 0))))
+                y1, y2 = sorted((int(float(bnd.findtext('ymin', '0') or 0)),
+                                 int(float(bnd.findtext('ymax', '0') or 0))))
+                cid = self._ensure_class(name)
+                self.boxes.append({
+                    'class_id': cid, 'class_name': name,
+                    'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2
+                })
+        except Exception as e:
+            print(f"XML 标注解析失败: {e}")
+
+    def _load_txt_boxes(self, label_path):
+        """读取 YOLO TXT -> self.boxes（归一化坐标转像素）
+
+        类别名优先用已加载的类别表回译（class_id 即行号）；类别表未加载时保留
+        原始 class_id 并显示为「类#id」，保存时仍能写回正确的数字索引。
+        """
+        try:
+            objs = read_txt_objects(
+                Path(label_path), self.img_width, self.img_height,
+                self.classes if self.classes else None
+            )
+        except Exception as e:
+            print(f"TXT 标注解析失败: {e}")
+            return
+        for o in objs:
+            cid = o.get('cls_id', -1)
+            try:
+                cid = int(cid)
+            except (TypeError, ValueError):
+                cid = -1
+            if 0 <= cid < len(self.classes):
+                name = self.classes[cid]
+            elif cid >= 0:
+                name = f"类#{cid}"
+            else:
+                name = self.classes[0] if self.classes else "目标"
+                cid = 0
+            self.boxes.append({
+                'class_id': cid, 'class_name': name,
+                'x1': o['x1'], 'y1': o['y1'], 'x2': o['x2'], 'y2': o['y2']
+            })
+
+    def load_image_data(self, row):
+        if row < 0: return
+        self.last_selected_row = row
+        data = self.image_list_data[row]
+        self.current_image_path = data['path']
+        
+        # 优化1：只读取一次硬盘（imread_unicode 兼容中文路径）
+        self.current_cv_img = imread_unicode(self.current_image_path)
+        if self.current_cv_img is None: 
+            QMessageBox.warning(self.parent, "错误", "无法读取图像")
+            return
+            
+        self.qt_pixmap = cv_img_to_qt(self.current_cv_img)
+        self.img_height, self.img_width = self.current_cv_img.shape[:2]
+        
+        self.boxes = []
+        self.current_box = None
+        self.is_modified = False
+        # 重置框编辑状态
+        self.selected_box_index = -1
+        self.resize_handle = None
+        self.moving_box = False
+        
+        # 解析标注（按当前格式：VOC XML 或 YOLO TXT）
+        if data['label_path'] and Path(data['label_path']).exists():
+            if self.annot_format == 'txt':
+                self._load_txt_boxes(data['label_path'])
+            else:
+                self._load_xml_boxes(data['label_path'])
+
+        self.update_annot_info_table()
+        self.btn_save_annot.setEnabled(True)
+        self.status_label.setText(f"正在标注: {data['name']}")
+        
+        # 初始视图复位
+        self.reset_view_fit()
+        self.save_settings()  # 记住当前编辑的图片
+
+    # ================= 优化3：视图变换与渲染 (QPainter) =================
+
+    def reset_view_fit(self):
+        """重置视图以适应窗口"""
+        if self.qt_pixmap is None: return
+        
+        label_w = self.annotate_image_label.width()
+        label_h = self.annotate_image_label.height()
+        if label_w == 0 or label_h == 0: return # 防止除零
+
+        scale_w = label_w / self.img_width
+        scale_h = label_h / self.img_height
+        self.scale_factor = min(scale_w, scale_h) * 0.95 # 留一点边距
+        
+        # 居中偏移
+        new_w = self.img_width * self.scale_factor
+        new_h = self.img_height * self.scale_factor
+        self.offset = QPoint(int((label_w - new_w) / 2), int((label_h - new_h) / 2))
+        
+        self.annotate_image_label.update() # 触发 PaintEvent
+
+    def img_to_screen(self, x, y):
+        """图像坐标 -> 屏幕坐标"""
+        sx = x * self.scale_factor + self.offset.x()
+        sy = y * self.scale_factor + self.offset.y()
+        return int(sx), int(sy)
+
+    def screen_to_img(self, sx, sy):
+        """屏幕坐标 -> 图像坐标"""
+        ix = (sx - self.offset.x()) / self.scale_factor
+        iy = (sy - self.offset.y()) / self.scale_factor
+        return int(ix), int(iy)
+
+    def screen_to_img_float(self, sx, sy):
+        """屏幕坐标 -> 图像坐标（保留浮点精度，用于框的移动/缩放）"""
+        ix = (sx - self.offset.x()) / self.scale_factor
+        iy = (sy - self.offset.y()) / self.scale_factor
+        return ix, iy
+
+    # ================= 新增：框编辑（选中/移动/缩放） =================
+
+    def hit_test_box(self, sx, sy):
+        """判断屏幕坐标命中的框索引，未命中返回 -1（优先选中更小的框）"""
+        ix, iy = self.screen_to_img_float(sx, sy)
+        tol = 6.0 / self.scale_factor  # 6px 屏幕容差转图像坐标
+        best = -1
+        best_area = None
+        for i, box in enumerate(self.boxes):
+            x1, y1, x2, y2 = box['x1'], box['y1'], box['x2'], box['y2']
+            if x1 - tol <= ix <= x2 + tol and y1 - tol <= iy <= y2 + tol:
+                area = (x2 - x1) * (y2 - y1)
+                if best == -1 or area < best_area:
+                    best = i
+                    best_area = area
+        return best
+
+    def hit_test_handle(self, sx, sy):
+        """判断屏幕坐标命中的调整手柄，未命中返回 None"""
+        if self.selected_box_index < 0 or self.selected_box_index >= len(self.boxes):
+            return None
+        box = self.boxes[self.selected_box_index]
+        h = self.handle_size / 2
+        handles = {
+            'tl': (box['x1'], box['y1']),
+            'tr': (box['x2'], box['y1']),
+            'bl': (box['x1'], box['y2']),
+            'br': (box['x2'], box['y2']),
+            't':  ((box['x1'] + box['x2']) / 2, box['y1']),
+            'b':  ((box['x1'] + box['x2']) / 2, box['y2']),
+            'l':  (box['x1'], (box['y1'] + box['y2']) / 2),
+            'r':  (box['x2'], (box['y1'] + box['y2']) / 2),
+        }
+        for name, (ix, iy) in handles.items():
+            hx, hy = self.img_to_screen(ix, iy)
+            if abs(sx - hx) <= h and abs(sy - hy) <= h:
+                return name
+        return None
+
+    def _apply_resize(self, handle, ix, iy):
+        """根据手柄与鼠标图像坐标调整选中框（限制在图像内，保证最小尺寸）"""
+        sb = self.drag_start_box
+        if not sb:
+            return
+        x1, y1, x2, y2 = sb['x1'], sb['y1'], sb['x2'], sb['y2']
+        ix = max(0, min(ix, self.img_width))
+        iy = max(0, min(iy, self.img_height))
+        min_size = 2
+        if 'l' in handle:
+            x1 = min(ix, x2 - min_size)
+        if 'r' in handle:
+            x2 = max(ix, x1 + min_size)
+        if 't' in handle:
+            y1 = min(iy, y2 - min_size)
+        if 'b' in handle:
+            y2 = max(iy, y1 + min_size)
+        box = self.boxes[self.selected_box_index]
+        box['x1'], box['y1'], box['x2'], box['y2'] = int(x1), int(y1), int(x2), int(y2)
+
+    def draw_handles(self, painter, box):
+        """绘制选中框的 8 个调整手柄 + 中心点"""
+        hs = self.handle_size
+        h = hs // 2
+        xs = [box['x1'], (box['x1'] + box['x2']) / 2, box['x2']]
+        ys = [box['y1'], (box['y1'] + box['y2']) / 2, box['y2']]
+        painter.setBrush(QColor(0, 229, 255))
+        painter.setPen(QPen(QColor(0, 0, 0), 1))
+        for ix in xs:
+            for iy in ys:
+                hx, hy = self.img_to_screen(ix, iy)
+                painter.drawRect(int(hx - h), int(hy - h), hs, hs)
+
+    def on_paint_event(self, event):
+        """核心渲染函数：替代原来的 redraw_image"""
+        painter = QPainter(self.annotate_image_label)
+        # 平滑缩放：缩小抗锯齿、放大双线性插值，消除 drawPixmap 默认最近邻采样导致的锯齿/马赛克
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)  # 框线保持锐利
+        
+        # 1. 绘制背景
+        painter.fillRect(self.annotate_image_label.rect(), QColor("#2b2b2b"))
+        
+        if self.qt_pixmap is None:
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(self.annotate_image_label.rect(), Qt.AlignmentFlag.AlignCenter, "请选择图像")
+            return
+
+        # 2. 绘制图像 (应用缩放和平移)
+        # 目标矩形 (屏幕上的位置)
+        target_rect = QRectF(
+            self.offset.x(), self.offset.y(),
+            self.img_width * self.scale_factor,
+            self.img_height * self.scale_factor
+        )
+        # 用预缩放缓存绘制：十字线跟随鼠标会触发高频重绘，避免每帧重采样原图
+        painter.drawPixmap(self.offset, self._scaled_pixmap())
+
+        # 3. 绘制已有的框
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        
+        font = painter.font()
+        font.setPointSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+
+        for i, box in enumerate(self.boxes):
+            # 转换坐标
+            x1, y1 = self.img_to_screen(box['x1'], box['y1'])
+            x2, y2 = self.img_to_screen(box['x2'], box['y2'])
+            w, h = x2 - x1, y2 - y1
+
+            is_selected = (i == self.selected_box_index)
+            # 每个框都重置为无填充，防止手柄等绘制状态污染后面的框
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if is_selected:
+                painter.setPen(QPen(QColor(0, 229, 255), 3))  # 选中框：青色加粗
+            else:
+                painter.setPen(QPen(QColor(0, 255, 0), 2))    # 普通框：绿色
+            painter.drawRect(x1, y1, w, h)
+
+            # 绘制标签背景
+            label_text = box['class_name']
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(label_text)
+            th = fm.height()
+            label_bg = QColor(0, 229, 255) if is_selected else QColor(0, 255, 0)
+            painter.fillRect(x1, y1 - th, tw + 4, th, label_bg)
+
+            painter.save()
+            painter.setPen(Qt.GlobalColor.black)
+            painter.drawText(x1 + 2, y1 - 2, label_text)
+            painter.restore()
+
+        # 选中框的手柄统一在最后绘制（避免污染其它框的填充状态）
+        if 0 <= self.selected_box_index < len(self.boxes):
+            self.draw_handles(painter, self.boxes[self.selected_box_index])
+
+        # 4. 绘制当前正在画的框
+        if self.current_box:
+            pen_curr = QPen(QColor(0, 0, 255), 2)
+            # 虚线效果
+            pen_curr.setStyle(Qt.PenStyle.DashLine) 
+            painter.setPen(pen_curr)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            
+            x1, y1 = self.img_to_screen(self.current_box['x1'], self.current_box['y1'])
+            x2, y2 = self.img_to_screen(self.current_box['x2'], self.current_box['y2'])
+            painter.drawRect(x1, y1, x2 - x1, y2 - y1)
+
+        # 5. 十字辅助线（画在最上层，贯穿整幅可见图像）
+        if self.crosshair_on and self.crosshair_screen is not None:
+            self._paint_crosshair(painter, target_rect)
+
+    def _scaled_pixmap(self):
+        """按当前 scale_factor 预缩放的原图缓存（缩放倍率不变时直接复用）"""
+        w = max(1, int(round(self.img_width * self.scale_factor)))
+        h = max(1, int(round(self.img_height * self.scale_factor)))
+        key = (round(self.scale_factor, 6), w, h)
+        if (self._scaled_pix is None or self._scaled_key != key
+                or self._scaled_src is not self.qt_pixmap):
+            self._scaled_pix = self.qt_pixmap.scaled(
+                w, h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._scaled_key = key
+            self._scaled_src = self.qt_pixmap
+        return self._scaled_pix
+
+    def _paint_crosshair(self, painter, img_rect):
+        """绘制贯穿整幅图像的横竖辅助线（labelImg 风格）"""
+        pt = self.crosshair_screen
+        if pt is None:
+            return
+        # 只在图像实际覆盖的区域内画（letterbox 留白处不画，避免误导）
+        visible = img_rect.intersected(QRectF(self.annotate_image_label.rect()))
+        if visible.isEmpty() or not visible.contains(pt):
+            return
+        sp = pt.toPoint()
+        x, y = sp.x() + 0.5, sp.y() + 0.5  # +0.5 让 1px 线落在像素列/行正中，锐利不虚
+        painter.save()
+        pen = QPen(QColor(0, 229, 255, 190), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # 水平线：贯穿图像宽度；垂直线：贯穿图像高度
+        painter.drawLine(QPointF(visible.left(), y), QPointF(visible.right(), y))
+        painter.drawLine(QPointF(x, visible.top()), QPointF(x, visible.bottom()))
+        painter.restore()
+
+    # ================= 交互事件处理 =================
+
+    def on_wheel_event(self, event):
+        """滚轮缩放"""
+        if self.qt_pixmap is None: return
+
+        angle = event.angleDelta().y()
+        zoom_in = angle > 0
+        
+        old_scale = self.scale_factor
+        zoom_rate = 1.1 if zoom_in else 0.9
+        self.scale_factor *= zoom_rate
+        
+        # 限制缩放范围
+        self.scale_factor = max(0.01, min(self.scale_factor, 50.0))
+        
+        # 以鼠标为中心缩放
+        mouse_pos = event.position()
+        
+        # 原理: (mouse - offset_old) / scale_old = img_point = (mouse - offset_new) / scale_new
+        # offset_new = mouse - img_point * scale_new
+        
+        vec_x = mouse_pos.x() - self.offset.x()
+        vec_y = mouse_pos.y() - self.offset.y()
+        
+        self.offset.setX(int(mouse_pos.x() - vec_x * (self.scale_factor / old_scale)))
+        self.offset.setY(int(mouse_pos.y() - vec_y * (self.scale_factor / old_scale)))
+        
+        self.annotate_image_label.update()
+
+    def on_mouse_press(self, event):
+        if self.qt_pixmap is None: return
+        
+        # 点击时让图像区域获得键盘焦点（W / A / D 等快捷键才能生效）
+        self.annotate_image_label.setFocus()
+        
+        # 右键或中键拖拽
+        if event.button() == Qt.MouseButton.RightButton or event.button() == Qt.MouseButton.MiddleButton:
+            self.panning = True
+            self.last_mouse_pos = event.position().toPoint()
+            self.annotate_image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+
+        # 左键处理
+        if event.button() == Qt.MouseButton.LeftButton:
+            # 如果是绘制模式
+            if self.drawing:
+                ix, iy = self.screen_to_img(event.position().x(), event.position().y())
+                # 限制在图片范围内
+                ix = max(0, min(ix, self.img_width))
+                iy = max(0, min(iy, self.img_height))
+                
+                self.start_point = (ix, iy)
+                self.current_box = {'x1': ix, 'y1': iy, 'x2': ix, 'y2': iy}
+                self.annotate_image_label.update()
+            else:
+                # ---- 浏览/编辑模式：框的选中 / 移动 / 缩放 ----
+                # 1. 点击选中框的调整手柄 -> 进入缩放
+                handle = self.hit_test_handle(event.position().x(), event.position().y())
+                if handle:
+                    self.resize_handle = handle
+                    self.drag_start_img = self.screen_to_img_float(event.position().x(), event.position().y())
+                    self.drag_start_box = dict(self.boxes[self.selected_box_index])
+                    return
+                # 2. 点击框内部 -> 选中该框并进入移动
+                idx = self.hit_test_box(event.position().x(), event.position().y())
+                if idx >= 0:
+                    self.selected_box_index = idx
+                    self.moving_box = True
+                    self.drag_start_img = self.screen_to_img_float(event.position().x(), event.position().y())
+                    self.drag_start_box = dict(self.boxes[idx])
+                    self.annot_info_table.selectRow(idx)  # 同步选中信息表行
+                    self.annotate_image_label.update()
+                    return
+                # 3. 点击空白处 -> 取消选中，并进入平移
+                if self.selected_box_index != -1:
+                    self.selected_box_index = -1
+                    self.annot_info_table.clearSelection()
+                    self.annotate_image_label.update()
+                self.panning = True
+                self.last_mouse_pos = event.position().toPoint()
+                self.annotate_image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def on_mouse_move(self, event):
+        if self.qt_pixmap is None: return
+
+        # 十字辅助线跟随鼠标（Qt 会把多次 update() 合并成一帧，不会重复重绘）
+        self.crosshair_screen = event.position()
+        if self.crosshair_on:
+            self.annotate_image_label.update()
+
+        if self.panning:
+            delta = event.position().toPoint() - self.last_mouse_pos
+            self.offset += delta
+            self.last_mouse_pos = event.position().toPoint()
+            self.annotate_image_label.update()
+            return
+
+        if self.drawing and self.start_point:
+            ix, iy = self.screen_to_img(event.position().x(), event.position().y())
+            ix = max(0, min(ix, self.img_width))
+            iy = max(0, min(iy, self.img_height))
+            
+            self.current_box = {
+                'x1': min(self.start_point[0], ix),
+                'y1': min(self.start_point[1], iy),
+                'x2': max(self.start_point[0], ix),
+                'y2': max(self.start_point[1], iy)
+            }
+            self.annotate_image_label.update()
+            return
+
+        # ---- 新增：拖动移动选中框 ----
+        if self.moving_box and self.selected_box_index >= 0:
+            ix, iy = self.screen_to_img_float(event.position().x(), event.position().y())
+            dx = ix - self.drag_start_img[0]
+            dy = iy - self.drag_start_img[1]
+            sb = self.drag_start_box
+            w = sb['x2'] - sb['x1']
+            h = sb['y2'] - sb['y1']
+            nx1 = sb['x1'] + dx
+            ny1 = sb['y1'] + dy
+            # 限制在图像范围内
+            if nx1 < 0: nx1 = 0
+            if ny1 < 0: ny1 = 0
+            if nx1 + w > self.img_width: nx1 = self.img_width - w
+            if ny1 + h > self.img_height: ny1 = self.img_height - h
+            box = self.boxes[self.selected_box_index]
+            box['x1'], box['y1'] = int(nx1), int(ny1)
+            box['x2'], box['y2'] = int(nx1 + w), int(ny1 + h)
+            self.annotate_image_label.update()
+            return
+
+        # ---- 新增：拖动调整手柄缩放选中框 ----
+        if self.resize_handle and self.selected_box_index >= 0:
+            ix, iy = self.screen_to_img_float(event.position().x(), event.position().y())
+            self._apply_resize(self.resize_handle, ix, iy)
+            self.annotate_image_label.update()
+            return
+
+        # ---- 新增：悬停光标反馈（仅浏览/编辑模式） ----
+        if not self.drawing:
+            handle = self.hit_test_handle(event.position().x(), event.position().y())
+            if handle:
+                cursor_map = {
+                    'tl': Qt.CursorShape.SizeFDiagCursor,
+                    'br': Qt.CursorShape.SizeFDiagCursor,
+                    'tr': Qt.CursorShape.SizeBDiagCursor,
+                    'bl': Qt.CursorShape.SizeBDiagCursor,
+                    't':  Qt.CursorShape.SizeVerCursor,
+                    'b':  Qt.CursorShape.SizeVerCursor,
+                    'l':  Qt.CursorShape.SizeHorCursor,
+                    'r':  Qt.CursorShape.SizeHorCursor,
+                }
+                self.annotate_image_label.setCursor(cursor_map[handle])
+                return
+            if self.hit_test_box(event.position().x(), event.position().y()) >= 0:
+                self.annotate_image_label.setCursor(Qt.CursorShape.SizeAllCursor)
+                return
+            self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def on_mouse_leave(self, event):
+        """鼠标离开图像区域时收起十字辅助线"""
+        if self.crosshair_screen is not None:
+            self.crosshair_screen = None
+            self.annotate_image_label.update()
+
+    def toggle_crosshair(self, checked):
+        """十字辅助线开关"""
+        self.crosshair_on = bool(checked)
+        if not self.crosshair_on:
+            self.crosshair_screen = None
+        self.annotate_image_label.update()
+        set_section("annotation", {"crosshair": self.crosshair_on})
+
+    def on_mouse_release(self, event):
+        if self.qt_pixmap is None: return
+
+        if self.panning:
+            self.panning = False
+            cursor = Qt.CursorShape.CrossCursor if self.drawing else Qt.CursorShape.ArrowCursor
+            self.annotate_image_label.setCursor(cursor)
+            return
+
+        # ---- 新增：结束移动/缩放 ----
+        if self.moving_box or self.resize_handle:
+            changed = False
+            if self.selected_box_index >= 0 and self.drag_start_box:
+                box = self.boxes[self.selected_box_index]
+                sb = self.drag_start_box
+                changed = (box['x1'], box['y1'], box['x2'], box['y2']) != \
+                          (int(sb['x1']), int(sb['y1']), int(sb['x2']), int(sb['y2']))
+            self.moving_box = False
+            self.resize_handle = None
+            self.drag_start_box = None
+            self.drag_start_img = None
+            if changed:
+                self.is_modified = True
+                self.update_annot_info_table()
+            self.annotate_image_label.update()
+            return
+
+        if self.drawing and self.start_point:
+            if self.class_combo.currentIndex() == -1:
+                QMessageBox.warning(self.parent, "提示", "请先选择类别")
+                self.cancel_drawing()
+                self.annotate_image_label.update()
+                return
+
+            ix, iy = self.screen_to_img(event.position().x(), event.position().y())
+            ix = max(0, min(ix, self.img_width))
+            iy = max(0, min(iy, self.img_height))
+            
+            x1 = min(self.start_point[0], ix)
+            y1 = min(self.start_point[1], iy)
+            x2 = max(self.start_point[0], ix)
+            y2 = max(self.start_point[1], iy)
+
+            if x2 - x1 > 2 and y2 - y1 > 2: # 忽略极小框
+                cid = self.class_combo.currentIndex()
+                self.boxes.append({
+                    'class_id': cid,
+                    'class_name': self.class_combo.currentText(),
+                    'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2
+                })
+                self.is_modified = True # 标记已修改
+                self.update_annot_info_table()
+                # 更新列表显示数量
+                if self.last_selected_row >= 0:
+                    self.image_list_data[self.last_selected_row]['annot_count'] = len(self.boxes)
+                    self.update_image_list_ui_item(self.last_selected_row)
+            
+            self.cancel_drawing()
+            self.annotate_image_label.update()
+
+    def cancel_drawing(self):
+        self.drawing = False
+        self.btn_draw_box.setChecked(False)
+        self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
+        self.start_point = None
+        self.current_box = None
+        self.status_label.setText(
+            "模式: 浏览 (W 绘制, A/D 翻页, 点击框选中/拖动移动/拖动手柄缩放, 右键拖拽, 滚轮缩放)"
+        )
+
+    # ================= 新增：键盘快捷键与翻页 =================
+
+    def on_key_press(self, event):
+        """图像区域键盘事件：
+        W 进入/退出绘制模式，A/D 上一张/下一张（←/→ 同样可用），
+        Delete 删除选中框，C 十字辅助线，Esc 取消
+        """
+        key = event.key()
+        if key == Qt.Key.Key_A or key == Qt.Key.Key_Left:
+            self.go_prev_image()
+            event.accept()
+            return
+        if key == Qt.Key.Key_D or key == Qt.Key.Key_Right:
+            self.go_next_image()
+            event.accept()
+            return
+        if key == Qt.Key.Key_W:
+            # 直接调 toggle 而不是 setChecked：clicked 信号不会因 setChecked 触发
+            self.enable_draw_box(not self.btn_draw_box.isChecked())
+            self.btn_draw_box.setChecked(self.drawing)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Delete:
+            self.delete_selected_box()
+            event.accept()
+            return
+        if key == Qt.Key.Key_C and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            # 十字辅助线开关
+            self.btn_crosshair.setChecked(not self.btn_crosshair.isChecked())
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.cancel_drawing()
+            if self.selected_box_index != -1:
+                self.selected_box_index = -1
+                self.annot_info_table.clearSelection()
+                self.annotate_image_label.update()
+            event.accept()
+            return
+        # 其余按键交给 QLabel 默认处理
+        QLabel.keyPressEvent(self.annotate_image_label, event)
+
+    def go_prev_image(self):
+        self.switch_image_by_offset(-1)
+
+    def go_next_image(self):
+        self.switch_image_by_offset(1)
+
+    def switch_image_by_offset(self, offset):
+        """按偏移切换图片（含未保存检测）"""
+        if not self.image_list_data:
+            return
+        if self.last_selected_row < 0:
+            target = 0
+        else:
+            target = self.last_selected_row + offset
+            if target < 0 or target >= len(self.image_list_data):
+                self.status_label.setText("已是第一张" if offset < 0 else "已是最后一张")
+                return
+        # 检查未保存的修改
+        if not self.check_unsaved_changes():
+            return
+        self.load_image_data(target)
+        self.image_list.selectRow(target)
+        item = self.image_list.item(target, 0)
+        if item:
+            self.image_list.scrollToItem(item)
+
+    def on_annot_info_item_changed(self, item):
+        """标注信息表内容被修改时同步到 boxes（主要用于类别修改）"""
+        if self._updating_table:
+            return
+        row = item.row()
+        col = item.column()
+        if row < 0 or row >= len(self.boxes):
+            return
+        if col == 0:  # 类别列
+            new_name = item.text().strip()
+            if new_name in self.classes:
+                cid = self.classes.index(new_name)
+                box = self.boxes[row]
+                if box['class_id'] != cid:
+                    box['class_id'] = cid
+                    box['class_name'] = new_name
+                    self.is_modified = True
+                    self.annotate_image_label.update()
+                    # 同步左侧图像列表的「种类」列
+                    if self.last_selected_row >= 0:
+                        label_types = sorted(set(b['class_name'] for b in self.boxes))
+                        self.image_list_data[self.last_selected_row]['label_types'] = label_types
+                        self.image_list.setItem(self.last_selected_row, 3, QTableWidgetItem(",".join(label_types)))
+            else:
+                # 非法输入时还原为原类别
+                item.setText(self.boxes[row]['class_name'])
+
+    # ================= 其他功能 =================
+
+    def update_annot_info_table(self):
+        self._updating_table = True
+        self.annot_info_table.blockSignals(True)
+        self.annot_info_table.setRowCount(len(self.boxes))
+        for i, box in enumerate(self.boxes):
+            self.annot_info_table.setItem(i, 0, QTableWidgetItem(box['class_name']))
+            for j, key in enumerate(['x1', 'y1', 'x2', 'y2']):
+                item = QTableWidgetItem(str(box[key]))
+                # 坐标列只读（位置/大小请在图上拖拽修改）
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.annot_info_table.setItem(i, j + 1, item)
+        self.annot_info_table.blockSignals(False)
+        self._updating_table = False
+
+    def update_image_list_ui_item(self, row):
+        """仅更新列表中的单行，避免全量刷新"""
+        data = self.image_list_data[row]
+        item_status = QTableWidgetItem("是" if len(self.boxes) > 0 else "否")
+        item_status.setForeground(QColor("#4caf50") if len(self.boxes) > 0 else QColor("#ff9800"))
+        item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_list.setItem(row, 1, item_status)
+        self.image_list.setItem(row, 2, QTableWidgetItem(str(len(self.boxes))))
+
+    def enable_draw_box(self, checked):
+        if not self.qt_pixmap:
+            self.btn_draw_box.setChecked(False)
+            return
+        self.drawing = checked
+        if checked:
+            # 进入绘制模式时取消当前框选中，避免手柄干扰
+            if self.selected_box_index != -1:
+                self.selected_box_index = -1
+                self.annot_info_table.clearSelection()
+                self.annotate_image_label.update()
+            self.annotate_image_label.setCursor(Qt.CursorShape.CrossCursor)
+            self.status_label.setText("模式: 绘制中 (按住左键拖动，再按 W 退出)")
+        else:
+            self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
+            self.status_label.setText(
+                "模式: 浏览 (W 绘制, A/D 翻页, 点击框选中/拖动移动/拖动手柄缩放, 右键拖拽, 滚轮缩放)"
+            )
+
+    def delete_selected_box(self):
+        row = self.annot_info_table.currentRow()
+        if row < 0 or row >= len(self.boxes):
+            # 表格未选中时，回退到图上选中的框
+            if self.selected_box_index >= 0 and self.selected_box_index < len(self.boxes):
+                row = self.selected_box_index
+            else:
+                return
+        del self.boxes[row]
+        # 维护选中索引
+        if self.selected_box_index >= row:
+            self.selected_box_index -= 1
+        if self.selected_box_index >= len(self.boxes):
+            self.selected_box_index = -1
+        self.is_modified = True
+        self.update_annot_info_table()
+        self.annotate_image_label.update()
+        if self.last_selected_row >= 0:
+            self.image_list_data[self.last_selected_row]['annot_count'] = len(self.boxes)
+            self.update_image_list_ui_item(self.last_selected_row)
+
+    def clear_all_boxes(self):
+        if not self.boxes: return
+        if QMessageBox.question(self.parent, "确认", "确定清空当前图片所有标注？") == QMessageBox.StandardButton.Yes:
+            self.boxes = []
+            self.selected_box_index = -1
+            self.annot_info_table.clearSelection()
+            self.is_modified = True
+            self.update_annot_info_table()
+            self.annotate_image_label.update()
+            if self.last_selected_row >= 0:
+                self.image_list_data[self.last_selected_row]['annot_count'] = 0
+                self.image_list_data[self.last_selected_row]['has_annotation'] = False
+                self.update_image_list_ui_item(self.last_selected_row)
+
+    def _class_id_of(self, box):
+        """取框的类别索引：优先按当前类别名在类别表中的位置，否则沿用读入时的原始 id"""
+        name = str(box.get('class_name', '')).strip()
+        if name in self.classes:
+            return self.classes.index(name)
+        try:
+            cid = int(box.get('class_id', -1))
+        except (TypeError, ValueError):
+            cid = -1
+        return cid if cid >= 0 else 0
+
+    def _write_xml(self, save_path, img_path):
+        """写出 VOC XML（像素坐标，name 写类别名）"""
+        W, H = int(self.img_width), int(self.img_height)
+        if self.current_cv_img is not None and self.current_cv_img.ndim == 3:
+            depth = int(self.current_cv_img.shape[2])
+        else:
+            depth = 3
+
+        root = ET.Element('annotation')
+        ET.SubElement(root, 'folder').text = img_path.parent.name or ''
+        ET.SubElement(root, 'filename').text = img_path.name
+        ET.SubElement(root, 'path').text = str(img_path)
+        source = ET.SubElement(root, 'source')
+        ET.SubElement(source, 'database').text = 'Unknown'
+        size = ET.SubElement(root, 'size')
+        ET.SubElement(size, 'width').text = str(W)
+        ET.SubElement(size, 'height').text = str(H)
+        ET.SubElement(size, 'depth').text = str(depth)
+        ET.SubElement(root, 'segmented').text = '0'
+
+        for box in self.boxes:
+            x1 = max(0, min(int(box['x1']), W))
+            y1 = max(0, min(int(box['y1']), H))
+            x2 = max(0, min(int(box['x2']), W))
+            y2 = max(0, min(int(box['y2']), H))
+            obj = ET.SubElement(root, 'object')
+            ET.SubElement(obj, 'name').text = str(box['class_name'])
+            ET.SubElement(obj, 'pose').text = 'Unspecified'
+            ET.SubElement(obj, 'truncated').text = '0'
+            ET.SubElement(obj, 'difficult').text = '0'
+            bnd = ET.SubElement(obj, 'bndbox')
+            ET.SubElement(bnd, 'xmin').text = str(x1)
+            ET.SubElement(bnd, 'ymin').text = str(y1)
+            ET.SubElement(bnd, 'xmax').text = str(x2)
+            ET.SubElement(bnd, 'ymax').text = str(y2)
+
+        ET.indent(root, space='    ')
+        xml_str = '<?xml version="1.0" ?>\n' + ET.tostring(root, encoding='unicode') + '\n'
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(save_path, 'w', encoding='utf-8') as f:
+            f.write(xml_str)
+
+    def _write_txt(self, save_path):
+        """写出 YOLO TXT（每行 class_id cx cy w h，归一化到 0~1）"""
+        W, H = float(self.img_width), float(self.img_height)
+        lines = []
+        for box in self.boxes:
+            cid = self._class_id_of(box)
+            x1 = max(0.0, min(float(box['x1']), W))
+            y1 = max(0.0, min(float(box['y1']), H))
+            x2 = max(0.0, min(float(box['x2']), W))
+            y2 = max(0.0, min(float(box['y2']), H))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            cx = ((x1 + x2) / 2.0) / W
+            cy = ((y1 + y2) / 2.0) / H
+            bw = (x2 - x1) / W
+            bh = (y2 - y1) / H
+            lines.append(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_text('\n'.join(lines) + ('\n' if lines else ''), encoding='utf-8')
+
+    def save_annotation(self):
+        if not self.current_image_path: return
+
+        # TXT 模式：class_id 是数字索引，必须有类别表才能保证写出的 id 正确
+        if self.annot_format == 'txt' and not self.classes:
+            QMessageBox.warning(
+                self.parent, "缺少类别文件",
+                "YOLO TXT 使用数字类别索引（class_id），请先在「类别文件」中加载类别列表：\n"
+                "每行一个类别名，行号即 class_id。"
+            )
+            return
+
+        img_path = Path(self.current_image_path)
+        suffix = '.txt' if self.annot_format == 'txt' else '.xml'
+        save_path = img_path.with_suffix(suffix)
+
+        # 路径逻辑同前（沿用当前格式，或 images/labels 兄弟目录）
+        curr_row = self.last_selected_row
+        if curr_row >= 0 and self.image_list_data[curr_row]['label_path']:
+             save_path = Path(self.image_list_data[curr_row]['label_path'])
+        else:
+            if 'images' in img_path.parts:
+                try:
+                    parts = list(img_path.parts)
+                    idx = len(parts) - 1 - parts[::-1].index('images')
+                    parts[idx] = 'labels'
+                    label_path = Path(*parts).with_suffix(suffix)
+                    if label_path.parent.exists():
+                        save_path = label_path
+                except: pass
+
+        try:
+            if self.annot_format == 'txt':
+                self._write_txt(save_path)
+            else:
+                self._write_xml(save_path, img_path)
+
+            self.status_label.setText(f"已保存: {save_path.name}")
+            self.is_modified = False # 重置修改标记
+
+            if curr_row >= 0:
+                self.image_list_data[curr_row]['label_path'] = str(save_path)
+                self.image_list_data[curr_row]['has_annotation'] = len(self.boxes) > 0
+                self.image_list_data[curr_row]['annot_count'] = len(self.boxes)
+                self.update_image_list_ui_item(curr_row)
+
+        except Exception as e:
+            QMessageBox.critical(self.parent, "错误", f"保存失败: {e}")

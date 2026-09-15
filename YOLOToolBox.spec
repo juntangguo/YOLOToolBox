@@ -1,0 +1,129 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller 打包配置 — YOLO 工作台（Windows / CPU 版 / 文件夹绿色版）
+
+构建：
+    python build_release.py              # 常规构建（无控制台窗口）
+    YOLOBOX_CONSOLE=1 pyinstaller ...    # 排错时带控制台
+
+产物：dist/YOLOToolBox/YOLOToolBox.exe
+"""
+import os
+from pathlib import Path
+from PyInstaller.utils.hooks import (collect_data_files, collect_submodules,
+                                     copy_metadata)
+
+# SPECPATH 是 spec 文件所在目录（PyInstaller 用 os.path.split 得到），
+# 这里做一次兼容判断，两种语义下都能拿到项目根目录。
+_here = Path(SPECPATH).resolve()
+PROJ = _here.parent if _here.is_file() else _here
+CONSOLE = os.environ.get("YOLOBOX_CONSOLE", "0") == "1"
+
+if not (PROJ / "GUI.py").exists():
+    raise SystemExit(f"[spec] 项目根目录识别错误: {PROJ}")
+
+datas = []
+hiddenimports = []
+
+# 1) 内置模型：随程序分发，避免目标机器首次运行去联网下载
+model = PROJ / "yolov8n.pt"
+if model.exists():
+    datas.append((str(model), "."))
+else:
+    print("[spec] 警告：未找到 yolov8n.pt，内置模型将缺失")
+
+# 1.5) ultralytics 画框字体：默认由 ultralytics 联网下载，
+#      必须随包分发，否则目标机器没网时画不出识别结果
+font_dir = PROJ / "assets" / "fonts"
+if font_dir.is_dir():
+    datas.append((str(font_dir), "assets/fonts"))
+else:
+    print("[spec] 警告：未找到 assets/fonts，离线绘图将不可用")
+
+# 2) ultralytics 的资源（cfg/datasets/*.yaml 等）与动态导入的子模块
+datas += collect_data_files("ultralytics")
+hiddenimports += collect_submodules(
+    "ultralytics", filter=lambda name: ".tests" not in name
+)
+
+# 3) 包元数据：ultralytics / torch 启动时会用 importlib.metadata 做版本校验
+for pkg in ("ultralytics", "torch", "torchvision"):
+    try:
+        datas += copy_metadata(pkg)
+    except Exception:
+        pass
+
+# 4) 动态导入、静态分析扫不到的模块
+hiddenimports += [
+    # matplotlib：本程序不再直接用（训练页已移除），但 ultralytics 内部会用到，
+    # 其后端属运行时动态选择，静态分析扫不到，故显式声明
+    "matplotlib.backends.backend_qtagg",
+    "matplotlib.backends.backend_qt5agg",
+    "matplotlib.backends.backend_agg",
+    # torch / torchvision
+    "torchvision", "torchvision.ops", "torchvision.models",
+    "torch._C", "torch._VF", "torch.utils.data",
+    # 其他运行时按需导入
+    "yaml", "requests", "psutil", "mss", "PIL.Image",
+]
+
+excludes = [
+    # 其他 Qt 绑定（环境里只有 PyQt6，排除掉避免误收集）
+    "PyQt5", "PySide2", "PySide6", "shiboken2", "shiboken6",
+    # 用不到的重型/开发期依赖
+    "tkinter", "IPython", "jupyter", "notebook", "nbformat",
+    "pytest", "sphinx", "docutils", "tensorboard", "seaborn",
+    "scipy", "sklearn", "onnx", "onnxruntime", "openvino",
+    # Qt 中未被使用的模块
+    "PyQt6.QtQuick", "PyQt6.QtQml", "PyQt6.QtQuickWidgets",
+    "PyQt6.QtMultimedia", "PyQt6.QtMultimediaWidgets",
+    "PyQt6.QtWebEngineCore", "PyQt6.QtWebEngineWidgets", "PyQt6.QtWebChannel",
+    "PyQt6.QtBluetooth", "PyQt6.QtNfc", "PyQt6.QtPositioning",
+    "PyQt6.QtSerialPort", "PyQt6.QtSql", "PyQt6.QtTest",
+    "PyQt6.QtDesigner", "PyQt6.QtHelp", "PyQt6.QtUiTools",
+    "PyQt6.QtCharts", "PyQt6.QtDataVisualization", "PyQt6.Qt3DCore",
+]
+
+a = Analysis(
+    ["GUI.py"],
+    pathex=[str(PROJ)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="YOLOToolBox",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,                     # 不能用 UPX：会压坏 Qt / torch 的 DLL
+    console=CONSOLE,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(PROJ / "assets" / "app.ico"),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="YOLOToolBox",
+)

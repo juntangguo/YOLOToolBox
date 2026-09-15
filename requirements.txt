@@ -1,0 +1,44 @@
+# ============================================================
+# YOLO 工作台 — 依赖清单
+#
+# 仅「从源码运行」或「重新打包」时需要装这些；
+# 打包好的绿色版（dist/YOLOToolBox）换台电脑直接用，无需任何环境。
+#
+# 环境：Python 3.10.x（开发验证版本 3.10.18，建议 3.10 系列）
+# 安装：
+#     pip install -r requirements.txt
+#
+# torch 注意：不指定源时会装 CUDA 版（体积 2GB+），本工具只用 CPU 推理，
+# 建议装 CPU 版以显著减小打包体积：
+#     pip install torch==2.13.0 torchvision==0.28.0 \
+#         --index-url https://download.pytorch.org/whl/cpu
+#
+# 下列版本号是开发/打包机的实测版本。若 pip 找不到某个版本，
+# 去掉 == 后面的版本号让它自选即可。
+# ============================================================
+
+# --- 界面 ---
+PyQt6==6.11.0
+
+# --- 推理 / 训练 ---
+ultralytics==8.4.129
+torch==2.13.0
+torchvision==0.28.0
+
+# --- 图像与数据处理 ---
+opencv-python==5.0.0.93
+numpy==2.2.6
+pillow==12.3.0
+matplotlib==3.10.9
+pandas==2.3.3
+
+# --- 其他运行时依赖 ---
+mss==10.2.0
+PyYAML==6.0.3
+requests==2.34.2
+psutil==7.2.2
+
+# --- 仅打包发布时需要（激活环境后）---
+# pip install pyinstaller==6.22.2
+#
+# lap 由 ultralytics 在首次使用跟踪功能时自动安装，一般无需手动处理。

@@ -1,0 +1,2 @@
+# 保留 config/ 目录结构。
+# 运行时生成的 user_settings.json 含本机绝对路径，已被 .gitignore 排除。

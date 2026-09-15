@@ -116,6 +116,33 @@ python GUI.py
 | 滚轮 | 图像缩放 |
 | 右键拖拽 | 图像平移 |
 
+## 打包发布
+
+一键打包脚本 `build_release.py`（在打包环境 `yolo` 下执行）：
+
+```bash
+# 文件夹绿色版：dist/YOLOToolBox/ + release/YOLOToolBox_win64_<日期>.zip
+python build_release.py
+
+# 单文件免安装 exe：dist/YOLOToolBox.exe + release/YOLOToolBox_win64_<日期>.exe
+python build_release.py --onefile
+```
+
+两种模式共用 `YOLOToolBox.spec`，由环境变量 `YOLOBOX_ONEFILE` 切换
+（脚本会自动设置，无需手动传）。排错时可加 `YOLOBOX_CONSOLE=1` 保留控制台窗口。
+
+| | 文件夹绿色版 | 单文件 exe |
+|---|---|---|
+| 产物 | 一个目录（约 891 MB）+ zip | 单个 exe（约 311 MB） |
+| 启动速度 | 10~30 秒 | **约 1~2 分钟**（每次启动解压内置环境到临时目录） |
+| 适用 | 自己长期使用 | 发给别人、要求单文件 |
+
+自检打包结果：
+
+```bash
+YOLOToolBox.exe --selftest selftest.txt   # 期望末尾 SELFTEST OK
+```
+
 ## 注意事项
 
 1. 首次使用时，请确保已安装所有依赖包

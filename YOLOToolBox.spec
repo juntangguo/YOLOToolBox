@@ -1,11 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置 — YOLO 工作台（Windows / CPU 版 / 文件夹绿色版）
+"""PyInstaller 打包配置 — YOLO 工作台（Windows / CPU 版）
 
 构建：
-    python build_release.py              # 常规构建（无控制台窗口）
-    YOLOBOX_CONSOLE=1 pyinstaller ...    # 排错时带控制台
+    python build_release.py                  # 常规构建（文件夹绿色版，无控制台窗口）
+    python build_release.py --onefile        # 单文件 exe（免安装单文件）
+    YOLOBOX_CONSOLE=1 pyinstaller ...        # 排错时带控制台
 
-产物：dist/YOLOToolBox/YOLOToolBox.exe
+环境变量：
+    YOLOBOX_CONSOLE=1   保留控制台窗口
+    YOLOBOX_ONEFILE=1   构建单文件 exe（否则构建文件夹绿色版）
+
+产物：
+    文件夹版：dist/YOLOToolBox/YOLOToolBox.exe
+    单文件版：dist/YOLOToolBox.exe
 """
 import os
 from pathlib import Path
@@ -17,6 +24,8 @@ from PyInstaller.utils.hooks import (collect_data_files, collect_submodules,
 _here = Path(SPECPATH).resolve()
 PROJ = _here.parent if _here.is_file() else _here
 CONSOLE = os.environ.get("YOLOBOX_CONSOLE", "0") == "1"
+# 单文件模式：把所有依赖打进 exe（启动时解压到临时目录）
+ONEFILE = os.environ.get("YOLOBOX_ONEFILE", "0") == "1"
 
 if not (PROJ / "GUI.py").exists():
     raise SystemExit(f"[spec] 项目根目录识别错误: {PROJ}")
@@ -99,11 +108,7 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
+_EXE_COMMON = dict(
     name="YOLOToolBox",
     debug=False,
     bootloader_ignore_signals=False,
@@ -118,12 +123,32 @@ exe = EXE(
     icon=str(PROJ / "assets" / "app.ico"),
 )
 
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="YOLOToolBox",
-)
+if ONEFILE:
+    # ---- 单文件模式：binaries / datas 全部塞进 EXE，不生成 COLLECT 目录 ----
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        **_EXE_COMMON,
+    )
+else:
+    # ---- 文件夹模式：EXE 只放脚本，依赖平铺到 COLLECT 目录 ----
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        **_EXE_COMMON,
+    )
+
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="YOLOToolBox",
+    )

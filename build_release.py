@@ -38,10 +38,14 @@
 --------------------------------------------------------------
 构建前脚本会清掉上次的产物。**大规模删除在本机 AI 沙箱里会被拦截，并
 直接打断当前进程**，所以对"文件数超过 40 的目录"脚本不删除、只改名成
-`*_stale_<时间>`（改名是原子操作，不受拦截）。想清掉这些目录，在普通
-终端里执行即可（那里没有拦截）：
+`*_stale_<时间>`（改名是原子操作，不受拦截）。想清掉这些目录，直接在
+命令行里执行（那里没有拦截）：
 
-    python build_release.py --purge-stale
+    "C:\\Users\\root\\.conda\\envs\\yolo\\python.exe" build_release.py --purge-stale
+
+注意：**不要直接敲 `python`** —— 本机的 `python` 被 Windows「应用执行
+别名」占着，会跳 Microsoft Store 并报 "Python was not found"。永远用上面
+那个绝对路径，或者先把 `C:\\Users\\root\\.conda\\envs\\yolo` 加进 PATH。
 """
 import hashlib
 import os
@@ -204,6 +208,10 @@ def human(n):
     return f"{n / 1048576:,.0f} MB"
 
 
+# 同一次运行里只提示一次"怎么清理旧产物"
+_hinted = {"stale": False}
+
+
 def prepare_output(p: Path, stamp: str):
     """把上次产物挪走。
 
@@ -226,6 +234,10 @@ def prepare_output(p: Path, stamp: str):
         p.rename(stale)
         kind = "文件" if stale.is_file() else "目录"
         print(f"  [清理] 旧{kind}已改名为 {stale.name}")
+        if not _hinted["stale"]:
+            _hinted["stale"] = True
+            print(f"         清掉这些旧产物：\"{sys.executable}\" "
+                  f"{Path(__file__).name} --purge-stale")
     except Exception as e:
         print(f"  [警告] 无法挪走 {p}: {e}")
 

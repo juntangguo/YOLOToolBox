@@ -133,18 +133,24 @@ python GUI.py
 
 ## 打包发布
 
-一键打包脚本 `build_release.py`（在打包环境 `yolo` 下执行）：
+打包脚本 `build_release.py` 必须用**打包环境 `yolo` 的解释器**运行
+（它装了 PyInstaller / PyQt6 / torch）：
 
-```bash
-# 单文件免安装 exe：dist/YOLOToolBox.exe + release/YOLOToolBox_win64_<日期>.exe
-python build_release.py --onefile
+```bat
+:: 单文件自解压 exe：dist/YOLOToolBox.exe + release/YOLOToolBox_win64_<日期>.exe
+C:\Users\root\.conda\envs\yolo\python.exe build_release.py --onefile
 
-# 文件夹绿色版：dist/YOLOToolBox/ + release/YOLOToolBox_win64_<日期>.zip
-python build_release.py
+:: 文件夹绿色版：dist/YOLOToolBox/ + release/YOLOToolBox_win64_<日期>.zip
+C:\Users\root\.conda\envs\yolo\python.exe build_release.py
 
-# 只清理历史遗留的 *_stale_* 旧产物
-python build_release.py --purge-stale
+:: 只清理构建留下的 *_stale_* 旧产物
+C:\Users\root\.conda\envs\yolo\python.exe build_release.py --purge-stale
 ```
+
+> **别直接敲 `python`。** 本机 `python` 没有装、被 Windows 的「应用执行别名」占着，
+> 会跳到 Microsoft Store 里并报
+> `Python was not found; run without arguments to install from the Microsoft Store...`。
+> 用上面那种绝对路径，或者先把 `C:\Users\root\.conda\envs\yolo` 加进 PATH。
 
 ### 单文件版是怎么做到"启动快"的
 

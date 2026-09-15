@@ -71,6 +71,20 @@ QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
     border-radius: 4px;
     padding: 5px;
 }
+/* 复选框：样式表不会自动继承给没写进规则的控件类，缺了这条就会回落成
+   系统默认黑字，在深色面板上几乎看不见（QLabel 是因为上面显式写了 color 才正常） */
+QCheckBox {
+    color: #ffffff;
+    font-family: "Segoe UI", "Microsoft YaHei";
+    font-size: 14px;
+    spacing: 6px;
+}
+QCheckBox:hover {
+    color: #00e5ff;
+}
+QCheckBox:disabled {
+    color: #777777;
+}
 /* 下拉框弹出列表：浅色背景 + 深色文字，翻找类别时更清晰 */
 QComboBox QAbstractItemView {
     background-color: #f7f7f7;

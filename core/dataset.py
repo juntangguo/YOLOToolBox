@@ -7,7 +7,8 @@
 - Roboflow                                  : 数据健康度总览（图数/标注/类别/格式）
 - Datumaro (Intel)                          : 标注自动识别（VOC XML / YOLO txt / images->labels）
 
-当前功能：扫描统计 / 类别实例分布（滚轮浏览）/ 浏览筛选 / 随机抽样 / 逐图预览。
+当前功能：扫描统计 / 类别实例分布（滚轮浏览）/ 按类别筛选 / 随机抽样 /
+         逐图预览 + 居中聚焦到目标类别标注。
 核心原则：
 1) 只读源数据 —— 本模块只读不写，绝不修改原数据集；
 2) 自动识别标注格式 —— 每张图优先找同名 .xml(VOC)，否则同名 .txt(YOLO 归一化)，
@@ -22,11 +23,11 @@ from collections import OrderedDict, defaultdict
 import cv2
 import xml.etree.ElementTree as ET
 
-from PyQt6.QtCore import Qt, QTimer, QRectF
+from PyQt6.QtCore import Qt, QTimer, QRectF, QSize
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QComboBox, QSpinBox, QPushButton,
-    QGroupBox, QVBoxLayout, QHBoxLayout, QLineEdit,
+    QGroupBox, QVBoxLayout, QHBoxLayout, QLineEdit, QCheckBox, QCompleter,
     QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QFileDialog, QMessageBox, QScrollArea,
     QSplitter, QPlainTextEdit,
@@ -277,6 +278,10 @@ class ClassBarChart(QWidget):
         super().__init__(parent)
         self._data = []
         self.setMinimumHeight(60)
+        self.setMinimumWidth(120)      # 没有它，放进 widgetResizable 的 QScrollArea 时宽度会塌成 0
+
+    def sizeHint(self):
+        return QSize(240, max(60, self.height()))
 
     def set_data(self, data):
         """data: [(name, objs, imgs)]，按降序排列或保持传入顺序（调用方负责）"""
@@ -338,16 +343,25 @@ class DatasetPreviewLabel(ZoomableImageLabel):
     """
     在 ZoomableImageLabel 基础上叠加标注框 + 中文类别名。
     框与文字使用 QPainter（Qt 字体渲染，天然支持中文），几何经 img_to_screen 换算。
+    - 支持「高亮某类别」：传入 highlight 后，其余类别的框与标签整体淡化，
+      以便在一张图里一眼分辨出要找的目标；
+    - 开启区域渲染（region_render）：放大到几十像素的小目标时不会生成超大中间位图。
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._objs = []
+        self._highlight = None
+        self.region_render = True
         self.paintEvent = self._on_paint  # 覆盖基类同名 monkey-patch
 
-    def set_objects(self, objs):
+    def set_objects(self, objs, highlight=None):
         self._objs = list(objs)
+        self._highlight = highlight
         self.update()
+
+    def highlight(self):
+        return self._highlight
 
     def _on_paint(self, event):
         super()._on_paint(event)          # 先画底图
@@ -356,7 +370,8 @@ class DatasetPreviewLabel(ZoomableImageLabel):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            pen_w = max(1, min(10, int(2.2 * self.scale_factor)))
+            # 下限 2px：整图/低倍率下 1px 抗锯齿线会被背景噪点吃掉，看不清框在哪
+            pen_w = max(2, min(10, int(2.2 * self.scale_factor)))
             font = QFont()
             fs = int(12 * self.scale_factor)
             fs = max(10, min(30, fs))
@@ -366,11 +381,15 @@ class DatasetPreviewLabel(ZoomableImageLabel):
             fm = QFontMetrics(font)
             # 需要像素面积才显示文字（缩太小只画框）
             show_label = fs >= 12
+            hi = str(self._highlight) if self._highlight else None
             for o in self._objs:
                 sx1, sy1 = self.img_to_screen(o['x1'], o['y1'])
                 sx2, sy2 = self.img_to_screen(o['x2'], o['y2'])
+                dimmed = hi is not None and str(o['name']) != hi
                 col = QColor(class_color(str(o['name'])))
-                painter.setPen(QPen(col, pen_w))
+                if dimmed:
+                    col.setAlpha(70)
+                painter.setPen(QPen(col, pen_w if not dimmed else max(1, pen_w - 1)))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(min(sx1, sx2), min(sy1, sy2),
                                  abs(sx2 - sx1), abs(sy2 - sy1))
@@ -381,11 +400,14 @@ class DatasetPreviewLabel(ZoomableImageLabel):
                     lx = min(sx1, sx2)
                     ly = min(sy1, sy2)
                     ty = ly - th if ly - th >= 0 else ly
-                    # 半透明底 + 文字
+                    # 半透明底 + 文字（淡化时整体降低不透明度）
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(0, 0, 0, 150))
+                    painter.setBrush(QColor(0, 0, 0, 90 if dimmed else 150))
                     painter.drawRoundedRect(QRectF(lx, ty, tw, th), 3, 3)
-                    painter.setPen(QColor('#ffffff'))
+                    tc = QColor('#ffffff')
+                    if dimmed:
+                        tc.setAlpha(95)
+                    painter.setPen(tc)
                     painter.drawText(QRectF(lx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, txt)
         finally:
             painter.end()
@@ -406,6 +428,7 @@ class DatasetModule:
         self._vis_rows = []              # 表格当前显示行 -> samples 索引
         self._subset = None              # 随机抽样子集（set of sample idx），None=不过滤
         self._filter_name = None         # 类别筛选
+        self._pv_objs = []               # 当前预览图的标注框（供聚焦/淡化复用，避免重读大图）
         self._loading = False
 
     # ================= UI =================
@@ -470,15 +493,51 @@ class DatasetModule:
         v.addWidget(self.summary_label)
         left.addWidget(g_sum)
 
-        # 4) 筛选 / 抽样
-        g_filter = QGroupBox("筛选与抽样")
+        # 4) 类别筛选 / 抽样
+        g_filter = QGroupBox("按类别筛选")
         v = QVBoxLayout(g_filter)
-        v.addWidget(QLabel("仅查看包含某类别的图片："))
+        v.addWidget(QLabel("找出包含某个类别的全部图片："))
         self.filter_combo = QComboBox()
+        self.filter_combo.setEditable(True)                       # 支持输入类别名搜索
+        self.filter_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.filter_combo.lineEdit().setPlaceholderText("输入类别名搜索，或点开下拉选择")
+        self.filter_combo.lineEdit().returnPressed.connect(self._on_filter_text)
+        cp = self.filter_combo.completer()
+        if cp is not None:
+            cp.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+            cp.setFilterMode(Qt.MatchFlag.MatchContains)          # 输入“二化”也能命中“二化螟”
+            cp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         v.addWidget(self.filter_combo)
+        self.filter_state_label = QLabel("")
+        self.filter_state_label.setWordWrap(True)
+        self.filter_state_label.setStyleSheet("color:#00bcd4;font-size:12px;")
+        v.addWidget(self.filter_state_label)
+        self.chk_focus = QCheckBox("🎯 自动居中放大到该类标注")
+        self.chk_focus.setChecked(True)
+        self.chk_focus.setToolTip("选中某类别后，预览会自动缩放并居中到该类别的标注框，\n"
+                                  "这样在大图里也能看清小目标的标注情况")
+        self.chk_focus.toggled.connect(lambda _=False: self._refocus())
+        v.addWidget(self.chk_focus)
+        hf = QHBoxLayout()
+        hf.addWidget(QLabel("聚焦方式"))
+        self.combo_focus_mode = QComboBox()
+        self.combo_focus_mode.addItem("全部实例（看整体）", "union")
+        self.combo_focus_mode.addItem("单个实例（看清细节）", "largest")
+        self.combo_focus_mode.setToolTip("一张图里有多个该类目标时：\n"
+                                         "全部实例 = 缩放到能同时容纳它们（倍数偏小）\n"
+                                         "单个实例 = 只对准最大的那个（放得更大、更清楚）")
+        self.combo_focus_mode.currentIndexChanged.connect(lambda _=0: self._refocus())
+        hf.addWidget(self.combo_focus_mode, 1)
+        v.addLayout(hf)
+        self.chk_dim = QCheckBox("淡化其它类别的框")
+        self.chk_dim.setChecked(True)
+        self.chk_dim.toggled.connect(lambda _=False: self._rehighlight())
+        v.addWidget(self.chk_dim)
+
+        v.addWidget(QLabel("随机抽样（在当前筛选结果内）："))
         h = QHBoxLayout()
-        h.addWidget(QLabel("随机抽"))
+        h.addWidget(QLabel("抽"))
         self.spin_sample = QSpinBox()
         self.spin_sample.setRange(1, 10000)
         self.spin_sample.setValue(20)
@@ -509,13 +568,16 @@ class DatasetModule:
         cv_ = QVBoxLayout(g_chart)
         cv_.setContentsMargins(6, 4, 6, 6)
         self.chart_scroll = QScrollArea()
-        self.chart_scroll.setWidgetResizable(False)
+        # widgetResizable=True 让图宽跟随视口；高度由 ClassBarChart.setFixedHeight 固定，
+        # 因此高度方向仍会正确出现滚动条（原来设 False，控件宽度塌成 0，图根本没画出来）
+        self.chart_scroll.setWidgetResizable(True)
         self.chart_scroll.setStyleSheet(
             "QScrollArea{background:transparent;border:1px solid #2c2f36;border-radius:6px;}"
             "QScrollBar:vertical{background:#1e1e1e;width:10px;margin:0;border-radius:5px;}"
             "QScrollBar::handle:vertical{background:#4a5560;min-height:24px;border-radius:5px;}"
             "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
             "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}")
+        self.chart_scroll.viewport().setStyleSheet("background:#14161a;")
         self.chart = ClassBarChart()
         self.chart_scroll.setWidget(self.chart)
         cv_.addWidget(self.chart_scroll)
@@ -543,6 +605,33 @@ class DatasetModule:
         self.preview_name_label.setStyleSheet("color:#8a949c;font-size:13px;")
         self.preview_name_label.setWordWrap(True)
         rl.addWidget(self.preview_name_label)
+
+        # 浏览 + 视角控制条
+        nav = QHBoxLayout()
+        nav.setSpacing(6)
+        self.btn_prev = QPushButton("◀ 上一张")
+        self.btn_prev.setToolTip("上一张（筛选结果内）")
+        self.btn_prev.clicked.connect(lambda: self._goto(-1))
+        self.btn_next = QPushButton("下一张 ▶")
+        self.btn_next.setToolTip("下一张（筛选结果内）")
+        self.btn_next.clicked.connect(lambda: self._goto(1))
+        self.nav_label = QLabel("0 / 0")
+        self.nav_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.nav_label.setStyleSheet("color:#8a949c;font-size:12px;")
+        self.btn_refocus = QPushButton("🎯 聚焦")
+        self.btn_refocus.setToolTip("重新居中放大到当前筛选类别的标注框")
+        self.btn_refocus.clicked.connect(self._refocus)
+        self.btn_fitview = QPushButton("⤢ 整图")
+        self.btn_fitview.setToolTip("恢复整图适应窗口")
+        self.btn_fitview.clicked.connect(self._fit_view)
+        nav.addWidget(self.btn_prev)
+        nav.addWidget(self.nav_label, 1)
+        nav.addWidget(self.btn_next)
+        nav.addSpacing(6)
+        nav.addWidget(self.btn_refocus)
+        nav.addWidget(self.btn_fitview)
+        rl.addLayout(nav)
+
         self.preview_label = DatasetPreviewLabel()
         self.preview_label.setText("点击表格行 → 显示图片与标注框\n滚轮缩放 / 右键拖拽")
         rl.addWidget(self.preview_label, 1)
@@ -624,7 +713,11 @@ class DatasetModule:
             QApplication.restoreOverrideCursor()
         self._subset = None
         self._filter_name = None
+        self._pv_objs = []
         self._refresh_class_combo()
+        self._update_filter_state()
+        self.btn_clear_sample.setEnabled(False)
+        self.sample_state_label.setText("")
         self._build_table()
         self._refresh_chart()
         self._refresh_summary()
@@ -643,15 +736,112 @@ class DatasetModule:
                 idx = self.filter_combo.findData(cur)
                 if idx >= 0:
                     self.filter_combo.setCurrentIndex(idx)
+            else:
+                self.filter_combo.setCurrentIndex(0)   # 可编辑下拉：确保落在「全部图片」
         finally:
             self._loading = False
 
-    def _on_filter_changed(self, _idx):
+    def _on_filter_changed(self, idx):
         if self._loading:
+            return
+        if idx < 0:
+            # 用户正在输入自由文本，等回车/下拉选择确认后再生效
             return
         self._filter_name = self.filter_combo.currentData()
         self._subset = None
+        self._update_filter_state()
         self._build_table()
+
+    def _on_filter_text(self):
+        """在下拉框里手动输入类别名后回车：解析成真实的类别条目。
+
+        支持只输入一部分（如“二化”命中“二化螟”）以及粘贴带计数的整条文本。
+        """
+        txt = self.filter_combo.currentText().strip()
+        if not txt:
+            self.filter_combo.setCurrentIndex(0)
+            return
+        name = txt.split('（')[0].strip()          # 去掉「（12 框 / 8 图）」后缀
+        idx = self.filter_combo.findData(name)      # 先试精确匹配
+        if idx < 0:
+            for i in range(self.filter_combo.count()):
+                d = self.filter_combo.itemData(i)
+                if d and name and (name in str(d) or str(d).startswith(name)):
+                    idx = i
+                    break
+        if idx < 0:
+            self.log(f"未找到类别「{name}」，已重置为全部图片")
+            idx = 0
+        self.filter_combo.setCurrentIndex(idx)
+
+    def _update_filter_state(self):
+        if not self._filter_name:
+            self.filter_state_label.setText("")
+            return
+        info = next((c for c in self.class_stats if c[0] == self._filter_name), None)
+        if info:
+            self.filter_state_label.setText(
+                f"已筛选「{self._filter_name}」：{info[2]} 张图 / {info[1]} 个框")
+        else:
+            self.filter_state_label.setText(f"已筛选「{self._filter_name}」")
+
+    # ---------- 预览视角：居中放大到目标类别的标注 ----------
+    def _highlight_name(self):
+        """需要淡化其它类别时返回当前筛选类别名；否则 None"""
+        if self._filter_name and self.chk_dim.isChecked():
+            return self._filter_name
+        return None
+
+    def _target_boxes(self):
+        """当前筛选类别的标注框（未筛选时为 []）"""
+        if not self._filter_name:
+            return []
+        return [o for o in self._pv_objs if str(o['name']) == str(self._filter_name)]
+
+    def _refocus(self):
+        """把预览居中放大到当前筛选类别的标注框；不满足条件时回到整图适应。"""
+        if self.preview_label.qt_pixmap is None:
+            return
+        boxes = self._target_boxes()
+        if not (self.chk_focus.isChecked() and boxes):
+            self.preview_label.fit_to_window()
+            return
+        # 多实例时，「全部实例」取并集一次看全；「单个实例」挑面积最大的那个看细节
+        if self.combo_focus_mode.currentData() == 'largest':
+            b = max(boxes, key=lambda o: (o['x2'] - o['x1']) * (o['y2'] - o['y1']))
+            x1, y1, x2, y2 = b['x1'], b['y1'], b['x2'], b['y2']
+        else:
+            x1 = min(o['x1'] for o in boxes)
+            y1 = min(o['y1'] for o in boxes)
+            x2 = max(o['x2'] for o in boxes)
+            y2 = max(o['y2'] for o in boxes)
+        if not self.preview_label.focus_on_rect(x1, y1, x2, y2):
+            self.preview_label.fit_to_window()
+
+    def _rehighlight(self):
+        """只更新框的绘制（不重读图片），用于切换「淡化其它类别」"""
+        self.preview_label.set_objects(self._pv_objs, highlight=self._highlight_name())
+
+    def _fit_view(self):
+        self.preview_label.fit_to_window()
+
+    def _goto(self, step):
+        """在（筛选后的）结果列表里上/下翻一张"""
+        n = self.table.rowCount()
+        if n <= 0:
+            return
+        r = self.table.currentRow()
+        r = 0 if r < 0 else r
+        r = max(0, min(n - 1, r + step))
+        self.table.selectRow(r)
+        item = self.table.item(r, 0)
+        if item is not None:
+            self.table.scrollToItem(item)
+
+    def _update_nav_label(self):
+        n = self.table.rowCount()
+        r = self.table.currentRow()
+        self.nav_label.setText(f"{r + 1} / {n}" if (n and r >= 0) else f"0 / {n}")
 
     def _apply_sample(self):
         pool = []
@@ -712,6 +902,11 @@ class DatasetModule:
         if self._vis_rows:
             self.table.selectRow(0)
             self._on_row_changed(0, 0, -1, -1)
+        else:
+            self.preview_name_label.setText("当前筛选下没有图片")
+            self.preview_label.clear_image()
+            self._pv_objs = []
+        self._update_nav_label()
 
     def _refresh_chart(self):
         top = sorted(self.class_stats, key=lambda x: x[1], reverse=True)
@@ -734,6 +929,7 @@ class DatasetModule:
 
     # ================= 预览 =================
     def _on_row_changed(self, row, _c, _pr, _pc):
+        self._update_nav_label()
         if row >= 0:
             self._pv_timer.start()
 
@@ -750,12 +946,18 @@ class DatasetModule:
             return
         # 尺寸回填
         if row < self.table.rowCount():
-            it = QTableWidgetItem(f"{s['img'].name}")
             h, w = img.shape[:2]
             self.table.item(row, 4).setText(f"{w}×{h}")
-        self.preview_label.set_image(img)
-        self.preview_label.set_objects(objs)
-        self.preview_label.fit_to_window()
+        self._pv_objs = objs
+        # reset_view=False：视角统一交给 _refocus() 决定（聚焦 or 整图适应）
+        self.preview_label.set_image(img, reset_view=False)
+        self.preview_label.set_objects(objs, highlight=self._highlight_name())
+        self._refocus()
+        # 在文件名旁标出本次聚焦的类别与框数，方便核对
+        if self._filter_name:
+            nb = len(self._target_boxes())
+            self.preview_name_label.setText(
+                f"{s['img']}\n🎯 聚焦类别：{self._filter_name}（本图 {nb} 个框）")
 
     # ================= 工具 =================
     def log(self, text):

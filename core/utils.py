@@ -326,6 +326,12 @@ class ZoomableImageLabel(QLabel):
         # 调用方已在 cv_img 上渲染好的检测结果叠加产生两层标签）
         self.detections = []
 
+        # 区域渲染：True 时只绘制视野内的那块图像（见 _paint_visible_region）。
+        # 默认 False，保持识别/标注页原有整图缩放行为不变。
+        # 数据集预览需要放大到几十像素的小目标，若按整图缩放会生成上万像素的
+        # 中间位图（5472x3648 放大 3 倍 = 1.6 万像素宽，几百 MB 内存），故开启。
+        self.region_render = False
+
         # 首次 resize 时自动 fit
         self._first_show = True
 
@@ -386,6 +392,43 @@ class ZoomableImageLabel(QLabel):
             int((self.height() - scaled_h) / 2),
         )
         self.update()
+
+    def focus_on_rect(self, x1, y1, x2, y2, pad=0.14, max_scale=None):
+        """把图像坐标矩形 (x1,y1)-(x2,y2) 居中放大到控件视野内。
+
+        用于「定位到某个小目标」：自动算出刚好容纳该矩形（外加 pad 比例边距）
+        的缩放比，并平移使矩形中心落在控件中心。
+        """
+        if self.qt_pixmap is None or self.img_width <= 0 or self.img_height <= 0:
+            return False
+        if self.width() <= 0 or self.height() <= 0:
+            return False
+
+        x1, x2 = sorted((float(x1), float(x2)))
+        y1, y2 = sorted((float(y1), float(y2)))
+        # 夹到图像范围内，容忍标注越界
+        x1 = max(0.0, min(float(self.img_width), x1))
+        x2 = max(0.0, min(float(self.img_width), x2))
+        y1 = max(0.0, min(float(self.img_height), y1))
+        y2 = max(0.0, min(float(self.img_height), y2))
+
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        vw = max(1.0, bw * (1.0 + 2 * pad))
+        vh = max(1.0, bh * (1.0 + 2 * pad))
+
+        scale = min(self.width() / vw, self.height() / vh)
+        upper = self.max_scale if max_scale is None else max_scale
+        self.scale_factor = max(self.min_scale, min(upper, scale))
+
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        self.offset = QPoint(
+            int(self.width() / 2.0 - cx * self.scale_factor),
+            int(self.height() / 2.0 - cy * self.scale_factor),
+        )
+        # 已经手动定过视角，别让「首次 resize 自动 fit」把焦点冲掉
+        self._first_show = False
+        self.update()
+        return True
 
     # ---------- 坐标转换 ----------
     def img_to_screen(self, ix, iy):
@@ -453,6 +496,29 @@ class ZoomableImageLabel(QLabel):
         else:
             self.update()
 
+    def _paint_visible_region(self, painter):
+        """只把「当前视野覆盖的那块图像」缩放贴到屏幕上。
+
+        与整图缩放的差别：整图缩放要先生成 `原图尺寸 × scale` 的中间位图，
+        放大到看清小目标时（scale 常 > 3）中间位图会到上万像素、几百 MB；
+        这里只取视野对应的小块源区域做采样，内存与耗时都只跟控件大小相关。
+        """
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        s = self.scale_factor
+        ox, oy = self.offset.x(), self.offset.y()
+
+        # 视野四角反算回图像坐标，并夹到图像范围内
+        ix0 = max(0.0, (0 - ox) / s)
+        iy0 = max(0.0, (0 - oy) / s)
+        ix1 = min(float(self.img_width), (self.width() - ox) / s)
+        iy1 = min(float(self.img_height), (self.height() - oy) / s)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return
+
+        src = QRectF(ix0, iy0, ix1 - ix0, iy1 - iy0)
+        dst = QRectF(ox + ix0 * s, oy + iy0 * s, (ix1 - ix0) * s, (iy1 - iy0) * s)
+        painter.drawPixmap(dst, self.qt_pixmap, src)
+
     def _on_paint(self, event):
         painter = QPainter(self)
         try:
@@ -460,6 +526,10 @@ class ZoomableImageLabel(QLabel):
             if self.qt_pixmap is None:
                 painter.setPen(QColor("#888"))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text() or "等待输入...")
+                return
+
+            if self.region_render:
+                self._paint_visible_region(painter)
                 return
 
             # 1) 绘制缩放后的图像

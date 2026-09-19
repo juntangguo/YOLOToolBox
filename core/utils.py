@@ -332,8 +332,14 @@ class ZoomableImageLabel(QLabel):
         # 中间位图（5472x3648 放大 3 倍 = 1.6 万像素宽，几百 MB 内存），故开启。
         self.region_render = False
 
-        # 首次 resize 时自动 fit
-        self._first_show = True
+        # 视图「意图」：决定控件尺寸变化时怎么自动适配
+        #   None                  = 用户已手动缩放/平移，不再自动改变视角
+        #   ('fit',)              = 保持整图适应
+        #   ('focus', rect, ...)  = 保持聚焦到该图像坐标矩形
+        # 必要性：后台 Tab 里的控件从没拿到过真实尺寸（一直是默认 640x480），
+        # 若只在 set_image 时适配一次，切过去就会「图很小、框很大」——
+        # 所以尺寸一变就按这个意图重新适配。
+        self._auto_view = ('fit',)
 
         # 绑定事件
         self.mousePressEvent = self._on_mouse_press
@@ -347,8 +353,13 @@ class ZoomableImageLabel(QLabel):
     def set_image(self, cv_img, detections=None, reset_view=True):
         """
         设置图像和检测结果（图像坐标系）。
-        reset_view=True 且图像尺寸发生变化（或首次设置）时，自动 fit_to_window；
-        视频流场景可传 reset_view=False 以保留用户当前的缩放/平移状态。
+
+        自动适配规则（配合 _auto_view 意图）：
+        - 首张图一定按控件大小适配（此时没有「用户的视角」需要保留）；
+        - reset_view=True 且图像尺寸变化时重新适配；
+        - reset_view=False 时保留视角，但若用户从未手动缩放/平移过仍会适配
+          （摄像头/桌面/视频首帧走这条，否则会以 100% 原尺寸裁切显示）。
+        另外控件尺寸变化时（拖窗口、切到本页）会自动按意图重新适配。
         """
         if cv_img is None or not hasattr(cv_img, 'size') or cv_img.size == 0:
             return
@@ -356,16 +367,22 @@ class ZoomableImageLabel(QLabel):
         h, w, ch = rgb.shape
         bytes_per_line = ch * w
         qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
-        self.qt_pixmap = QPixmap.fromImage(qimg)
 
-        size_changed = (self.img_width != w or self.img_height != h) or self.qt_pixmap is None and True
         first_load = self.img_width == 0 or self.img_height == 0
+        size_changed = (self.img_width != w or self.img_height != h)
+
+        self.qt_pixmap = QPixmap.fromImage(qimg)
         self.img_width = w
         self.img_height = h
         self.detections = list(detections) if detections else []
         # 清空 fallback 文字，避免覆盖图像
         self.setText("")
-        if reset_view and (first_load or size_changed):
+        # 需要重新适配的三种情况：
+        #  1) 本控件的首张图 —— 没有任何「用户视角」需要保留
+        #  2) 调用方要求复位（reset_view=True）且图像尺寸发生了变化
+        #  3) 调用方要求保留视角、但用户其实从未手动缩放/平移过（_auto_view 还在）
+        #     —— 摄像头/桌面/视频的首帧属于这类，否则会以 100% 原尺寸裁切显示
+        if first_load or (size_changed and (reset_view or self._auto_view is not None)):
             self.fit_to_window()
         else:
             self.update()
@@ -374,10 +391,12 @@ class ZoomableImageLabel(QLabel):
         """清除图像与检测框，回到文字占位状态"""
         self.qt_pixmap = None
         self.detections = []
+        self._auto_view = ('fit',)
         self.update()
 
     def fit_to_window(self):
-        """等比缩放到刚好适合当前控件大小，居中显示"""
+        """等比缩放到刚好适合当前控件大小，居中显示（并把视图意图记为「整图适应」）"""
+        self._auto_view = ('fit',)
         if self.qt_pixmap is None or self.img_width == 0 or self.img_height == 0:
             return
         if self.width() <= 0 or self.height() <= 0:
@@ -425,8 +444,8 @@ class ZoomableImageLabel(QLabel):
             int(self.width() / 2.0 - cx * self.scale_factor),
             int(self.height() / 2.0 - cy * self.scale_factor),
         )
-        # 已经手动定过视角，别让「首次 resize 自动 fit」把焦点冲掉
-        self._first_show = False
+        # 记住「聚焦这个矩形」的意图：窗口尺寸变化后按新尺寸重新聚焦，而不是被 fit 冲掉
+        self._auto_view = ('focus', (x1, y1, x2, y2), pad, max_scale)
         self.update()
         return True
 
@@ -453,12 +472,16 @@ class ZoomableImageLabel(QLabel):
             self.panning = True
             self.last_mouse_pos = event.position().toPoint()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            # 用户开始手动平移 -> 退出「自适应」，之后尺寸变化不再改视角
+            self._auto_view = None
 
     def _on_mouse_move(self, event):
         if self.panning and self.last_mouse_pos is not None:
             delta = event.position().toPoint() - self.last_mouse_pos
             self.offset += delta
             self.last_mouse_pos = event.position().toPoint()
+            if not delta.isNull():
+                self._auto_view = None   # 真的拖动了才算用户接管视角
             self.update()
 
     def _on_mouse_release(self, event):
@@ -485,16 +508,26 @@ class ZoomableImageLabel(QLabel):
         self.offset.setX(int(mouse_pos.x() - img_x * new_scale))
         self.offset.setY(int(mouse_pos.y() - img_y * new_scale))
         self.scale_factor = new_scale
+        # 用户手动缩放过 -> 退出「自适应」
+        self._auto_view = None
         self.update()
+
+    def reapply_auto_view(self):
+        """按当前「视图意图」重新适配（控件尺寸变化 / 页面刚拿到真实尺寸时调用）"""
+        v = self._auto_view
+        if v is None or self.qt_pixmap is None:
+            self.update()
+            return
+        if v[0] == 'fit':
+            self.fit_to_window()
+        else:
+            _, (x1, y1, x2, y2), pad, max_scale = v
+            self.focus_on_rect(x1, y1, x2, y2, pad=pad, max_scale=max_scale)
 
     def _on_resize(self, event):
         super().resizeEvent(event)
-        # 首次获得有效尺寸时自动 fit
-        if self._first_show and self.qt_pixmap is not None and self.width() > 0 and self.height() > 0:
-            self.fit_to_window()
-            self._first_show = False
-        else:
-            self.update()
+        # 尺寸一变就按意图重新适配（拖窗口、或后台 Tab 第一次拿到真实尺寸）
+        self.reapply_auto_view()
 
     def _paint_visible_region(self, painter):
         """只把「当前视野覆盖的那块图像」缩放贴到屏幕上。

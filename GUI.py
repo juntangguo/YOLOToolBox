@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont
 
 # 导入自定义模块
@@ -391,14 +391,25 @@ class YoloSystem(QMainWindow):
         self.init_modules()
 
     def on_tab_changed(self, index):
-        """切回标注页时，若图像尚未完成视图适配则补一次（启动后台恢复数据集的场景）"""
-        if index != 1:   # 0=智能识别, 1=数据集标注, 2=数据集管理
-            return
-        m = self.annotation_module
-        if m is None or getattr(m, 'qt_pixmap', None) is None:
-            return
-        if abs(getattr(m, 'scale_factor', 1.0) - 1.0) < 1e-9:
-            m.reset_view_fit()
+        """切页时补一次视图自适应。
+
+        后台 Tab 里的图像控件从未被真正布局过（尺寸一直停在默认的 640x480），
+        按那个尺寸算出来的缩放比会让图像看起来很小、根本没铺满图像框；
+        切过来拿到真实尺寸后必须补一次。延后一拍执行，等布局生效。
+        """
+        QTimer.singleShot(0, lambda: self._refit_tab_view(index))
+
+    def _refit_tab_view(self, index):
+        """按当前页面补做视图适配（0=智能识别, 1=数据集标注, 2=数据集管理）"""
+        if index == 1:
+            m = self.annotation_module
+            if m is not None and hasattr(m, 'refit_view_if_auto'):
+                m.refit_view_if_auto()
+        elif index == 2:
+            m = self.dataset_module
+            label = getattr(m, 'preview_label', None) if m is not None else None
+            if label is not None and hasattr(label, 'reapply_auto_view'):
+                label.reapply_auto_view()
 
     def init_modules(self):
         """初始化各功能模块"""

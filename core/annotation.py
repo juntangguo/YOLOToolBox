@@ -3,32 +3,38 @@ import numpy as np
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVBoxLayout,
-                             QHBoxLayout, QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
-                             QAbstractItemView, QLabel, QMessageBox, QWidget, QFileDialog,
-                             QSizePolicy, QStyledItemDelegate, QCompleter)
+                             QHBoxLayout, QGridLayout, QComboBox, QTableWidget, QTableWidgetItem,
+                             QHeaderView, QAbstractItemView, QLabel, QMessageBox, QWidget,
+                             QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog)
 from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
 from PyQt6.QtGui import QColor, QImage, QPixmap, QCursor, QPainter, QPen
 from .utils import cv_img_to_qt, imread_unicode
 from .settings import get_section, set_section
 from .dataset import read_txt_objects
 
-class ClassComboDelegate(QStyledItemDelegate):
-    """标注信息表「类别」列的下拉编辑委托（双击单元格可修改类别）"""
 
-    def __init__(self, parent, module):
-        super().__init__(parent)
-        self.module = module
+# 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
+STATUS_BROWSE = ("模式: 浏览 (W 绘制, 1~9 选候选类别, R 沿用选中框类别, A/D 翻页, "
+                 "双击框改类别, 点击框可移动/缩放手柄缩放, 右键拖拽, 滚轮缩放)")
 
-    def createEditor(self, parent, option, index):
-        editor = QComboBox(parent)
-        editor.addItems(self.module.classes)
-        current = index.data(Qt.ItemDataRole.DisplayRole)
-        if current:
-            editor.setCurrentText(current)
-        return editor
 
-    def setModelData(self, editor, model, index):
-        model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
+def _chip_qss(kind, active):
+    """候选类别「小药丸」按钮的样式（深色主题；active = 当前目标类别）
+
+    字号 11px：实测（QFontMetrics）DOTA 那类长英文类名在 2/3 列布局下刚好放得下。
+    """
+    if active:
+        return ("QPushButton{background-color:#00bcd4;color:#08262d;border:1px solid #00e5ff;"
+                "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:bold;}")
+    if kind == 'image':
+        # 本图已框：青色边框，最醒目
+        return ("QPushButton{background-color:#12333d;color:#8fe9ff;border:1px solid #2b6d7d;"
+                "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:normal;}"
+                "QPushButton:hover{background-color:#1a4a58;border-color:#00bcd4;}")
+    # 数据集常用：低饱和灰，不与本图候选抢注意力
+    return ("QPushButton{background-color:#2d3339;color:#c9d4dc;border:1px solid #3d4852;"
+            "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:normal;}"
+            "QPushButton:hover{background-color:#38424b;border-color:#7f8c99;}")
 
 
 class AnnotationModule:
@@ -59,6 +65,12 @@ class AnnotationModule:
         self.last_mouse_pos = QPoint() # 上一次鼠标位置 (用于拖拽)
         self.panning = False        # 是否正在平移
 
+        # 视图自适应：True 时控件尺寸一变（拖窗口 / 切到本 Tab 首次拿到真实尺寸）
+        # 就重新按框大小适配；一旦用户手动缩放或平移就置 False，不再自动改视角。
+        # 之前只在 load_image_data 里适配一次，而 Tab 在后台时 label 一直是默认
+        # 640x480，切过来就会「图很小、框很大」。
+        self.auto_fit = True
+
         # 绘图过程中的临时变量
         self.start_point = None     # 绘图起点 (图像坐标)
         self.current_box = None     # 正在绘制的框
@@ -70,7 +82,6 @@ class AnnotationModule:
         self.drag_start_img = None    # 拖拽开始时的鼠标图像坐标 (float)
         self.drag_start_box = None    # 拖拽开始时的框快照
         self.handle_size = 8          # 调整手柄尺寸 (屏幕像素)
-        self._updating_table = False  # 表格刷新标志（避免 itemChanged 误触发）
 
         # --- 十字辅助线（labelImg 风格，贯穿整幅图像的横竖辅助线） ---
         self.crosshair_on = True        # 是否显示十字辅助线
@@ -79,6 +90,13 @@ class AnnotationModule:
         self._scaled_pix = None         # 缓存的缩放后 QPixmap
         self._scaled_key = None         # 缓存键 (缩放后宽, 高)
         self._scaled_src = None         # 缓存对应的原始 QPixmap 对象
+
+        # --- 候选类别（快速选类，省去反复翻下拉框） ---
+        self.image_class_counts = {}    # 本图各类别的框数 {类别名: 数量}
+        self.dataset_class_counts = {}  # 全数据集各类别的实例数 {类别名: 数量}
+        self._key_candidates = []       # 数字键 1~9 对应的类别名（本图候选优先）
+        self._cand_sig = None           # 候选区「内容签名」，相同就不重建按钮（避免闪烁）
+        self.auto_pick_class = True     # 打开图片时自动预选本图高频类别
 
     def init_ui(self, tab_annotate):
         layout = tab_annotate.layout()
@@ -144,8 +162,52 @@ class AnnotationModule:
         self.image_list.verticalHeader().setVisible(False)
         self.image_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.image_list.cellClicked.connect(self.on_image_list_clicked) # 修改事件绑定
+        # 允许压到较矮：左栏新增了「候选类别」区，两个表格要能一起让出空间
+        self.image_list.setMinimumHeight(70)
         img_list_layout.addWidget(self.image_list)
         img_list_group.setLayout(img_list_layout)
+
+        # 2.5 候选类别：本图已框的类别 + 数据集里最常出现的类别，点一下/按数字键就选好
+        #     （测报灯数据一张图常是同一种虫子重复出现，这样省掉反复翻类别下拉的时间）
+        cand_group = QGroupBox("🎯 候选类别")
+        cand_layout = QVBoxLayout()
+        cand_layout.setSpacing(4)
+
+        self.cand_img_label = QLabel("本图已框：还没有")
+        self.cand_img_label.setStyleSheet("color: #8a949c; font-size: 11px;")
+        self.cand_img_grid = QGridLayout()
+        self.cand_img_grid.setContentsMargins(0, 0, 0, 0)
+        self.cand_img_grid.setSpacing(4)
+
+        self.cand_data_label = QLabel("数据集常用：未统计")
+        self.cand_data_label.setStyleSheet("color: #8a949c; font-size: 11px;")
+        self.cand_data_grid = QGridLayout()
+        self.cand_data_grid.setContentsMargins(0, 0, 0, 0)
+        self.cand_data_grid.setSpacing(4)
+
+        self.chk_auto_pick = QCheckBox("自动预选")
+        self.chk_auto_pick.setToolTip(
+            "勾选后：打开一张已有标注的图片时，「目标类别」自动切成该图里框数最多的那一类，\n"
+            "按 W 拖框就能直接画，不用先选类别（可在「候选类别」里一键改）。\n"
+            "关掉则完全手动：点候选按钮 / 数字键 1~9 / 下拉框选类别。"
+        )
+        self.chk_auto_pick.setChecked(self.auto_pick_class)
+        # 不抢焦点：否则点完复选框后图像区的 W / A / D 快捷键会失效
+        self.chk_auto_pick.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_auto_pick.toggled.connect(self.on_auto_pick_toggled)
+
+        # 标签行 + 右侧「自动预选」开关（省一行高度）
+        cand_head = QHBoxLayout()
+        cand_head.setContentsMargins(0, 0, 0, 0)
+        cand_head.addWidget(self.cand_img_label)
+        cand_head.addStretch()
+        cand_head.addWidget(self.chk_auto_pick)
+
+        cand_layout.addLayout(cand_head)
+        cand_layout.addLayout(self.cand_img_grid)
+        cand_layout.addWidget(self.cand_data_label)
+        cand_layout.addLayout(self.cand_data_grid)
+        cand_group.setLayout(cand_layout)
 
         # 3. 标注工具
         annotate_tools_group = QGroupBox("标注工具")
@@ -205,25 +267,11 @@ class AnnotationModule:
 
         annotate_tools_group.setLayout(annotate_tools_layout)
 
-        # 4. 标注信息
-        annot_info_group = QGroupBox("标注信息")
-        annot_info_layout = QVBoxLayout()
-        self.annot_info_table = QTableWidget()
-        self.annot_info_table.setColumnCount(5)
-        self.annot_info_table.setHorizontalHeaderLabels(["类别", "x1", "y1", "x2", "y2"])
-        self.annot_info_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.annot_info_table.verticalHeader().setVisible(False)
-        self.annot_info_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        # 类别列使用下拉框编辑（双击单元格可修改类别）
-        self.annot_info_table.setItemDelegateForColumn(0, ClassComboDelegate(self.annot_info_table, self))
-        self.annot_info_table.itemChanged.connect(self.on_annot_info_item_changed)
-        annot_info_layout.addWidget(self.annot_info_table)
-        annot_info_group.setLayout(annot_info_layout)
-
+        # （原「4. 标注信息」表格已移除：左栏空间让给候选类别，改类别改为双击图上的框）
         controls_layout.addWidget(dataset_group)
         controls_layout.addWidget(img_list_group)
+        controls_layout.addWidget(cand_group)
         controls_layout.addWidget(annotate_tools_group)
-        controls_layout.addWidget(annot_info_group)
 
         # 左侧容器
         left_widget = self.parent.findChild(QWidget, "annotate_left_widget")
@@ -241,8 +289,8 @@ class AnnotationModule:
                 if item.widget(): item.widget().deleteLater()
             left_layout.addWidget(dataset_group)
             left_layout.addWidget(img_list_group)
+            left_layout.addWidget(cand_group)
             left_layout.addWidget(annotate_tools_group)
-            left_layout.addWidget(annot_info_group)
 
         # --- 右侧标注区域 ---
         annotate_layout = self.parent.findChild(QVBoxLayout, "annotate_display_layout")
@@ -262,6 +310,7 @@ class AnnotationModule:
             
             # 绑定事件 (使用 Monkey Patching 方式覆盖 Label 的事件)
             self.annotate_image_label.mousePressEvent = self.on_mouse_press
+            self.annotate_image_label.mouseDoubleClickEvent = self.on_mouse_double_click
             self.annotate_image_label.mouseMoveEvent = self.on_mouse_move
             self.annotate_image_label.mouseReleaseEvent = self.on_mouse_release
             self.annotate_image_label.leaveEvent = self.on_mouse_leave
@@ -269,6 +318,9 @@ class AnnotationModule:
             self.annotate_image_label.keyPressEvent = self.on_key_press
             # 需要在 Label 上重绘时触发 (例如 Resize)
             self.annotate_image_label.paintEvent = self.on_paint_event 
+            # 尺寸变化 / 首次显示时跟随自适应（切 Tab 后 label 才拿到真实尺寸）
+            self.annotate_image_label.resizeEvent = self.on_label_resize
+            self.annotate_image_label.showEvent = self.on_label_show
 
             # 设置图像标签的尺寸策略
             self.annotate_image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -316,15 +368,20 @@ class AnnotationModule:
                 self.annotate_image_label.setMouseTracking(True)
                 self.annotate_image_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 self.annotate_image_label.mousePressEvent = self.on_mouse_press
+                self.annotate_image_label.mouseDoubleClickEvent = self.on_mouse_double_click
                 self.annotate_image_label.mouseMoveEvent = self.on_mouse_move
                 self.annotate_image_label.mouseReleaseEvent = self.on_mouse_release
                 self.annotate_image_label.leaveEvent = self.on_mouse_leave
                 self.annotate_image_label.wheelEvent = self.on_wheel_event
                 self.annotate_image_label.keyPressEvent = self.on_key_press
                 self.annotate_image_label.paintEvent = self.on_paint_event
+                self.annotate_image_label.resizeEvent = self.on_label_resize
+                self.annotate_image_label.showEvent = self.on_label_show
 
         # 恢复上次的数据集目录 / 类别文件（延迟扫描，避免阻塞窗口首帧）
         self._restore_settings()
+        # 首帧就把候选区的提示文案摆对（还没加载数据集时）
+        self.refresh_candidates()
 
     # ================= 参数持久化 =================
 
@@ -346,6 +403,13 @@ class AnnotationModule:
             self.btn_crosshair.blockSignals(True)
             self.btn_crosshair.setChecked(self.crosshair_on)
             self.btn_crosshair.blockSignals(False)
+
+        # 打开图片时是否预选本图高频类别（默认开）
+        if hasattr(self, 'chk_auto_pick'):
+            self.auto_pick_class = bool(s.get("auto_pick", True))
+            self.chk_auto_pick.blockSignals(True)
+            self.chk_auto_pick.setChecked(self.auto_pick_class)
+            self.chk_auto_pick.blockSignals(False)
 
         if not s:
             return
@@ -391,6 +455,7 @@ class AnnotationModule:
                 "classes_file": self.classes_file_edit.text(),
                 "annot_format": self.annot_format,
                 "crosshair": self.crosshair_on,
+                "auto_pick": self.auto_pick_class,
                 "last_image": self.current_image_path or "",
             })
         except Exception as e:
@@ -482,6 +547,10 @@ class AnnotationModule:
             self.class_combo.clear()
             self.class_combo.addItems(self.classes)
             self.status_label.setText(f"已加载 {len(self.classes)} 个类别")
+            # 类别名变了（例如数字 id 回译成中文），已扫描的数据集要重扫一遍
+            # 才能让「数据集常用」候选和列表里的「种类」列用上新名字
+            if self.image_list_data:
+                self.load_dataset()
         except Exception as e:
             QMessageBox.critical(self.parent, "错误", f"加载类别失败: {e}")
 
@@ -506,6 +575,160 @@ class AnnotationModule:
         self.class_combo.blockSignals(False)
         return len(self.classes) - 1
 
+    # ================= 候选类别（快速选类） =================
+
+    def _count_boxes_by_class(self):
+        """本图各类别的框数 {类别名: 数量}"""
+        c = {}
+        for b in self.boxes:
+            name = str(b.get('class_name', '')).strip() or '未命名'
+            c[name] = c.get(name, 0) + 1
+        return c
+
+    @staticmethod
+    def _clear_grid(grid):
+        """清空 QGridLayout 里的控件（重建候选按钮用）"""
+        while grid.count():
+            item = grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    @staticmethod
+    def _chip_text(name, cap):
+        """按钮文字：过长类别名做省略（完整名字在 tooltip 里）"""
+        return name if len(name) <= cap else name[:cap] + '…'
+
+    def _make_chip(self, name, count, kind, active, number=None):
+        """候选类别小按钮：点击 = 把该类别设为当前「目标类别」
+
+        数量后缀只在类名较短时显示（中/短名 3 列也放得下）；
+        DOTA 那种长英文类名就只显示名字，数量放 tooltip —— 见 probe_chip_width 实测。
+        """
+        show_count = len(name) <= 6
+        text = self._chip_text(name, 13)
+        btn = QPushButton(f"{text} ×{count}" if show_count else text)
+        tip = f"{name}\n" + ("本图已框" if kind == 'image' else "数据集共") + f" {count} 个框"
+        if number:
+            tip += f"\n快捷键：数字键 {number}"
+        tip += "\n点击即设为「目标类别」"
+        btn.setToolTip(tip)
+        # 不抢焦点：点完按钮，图像区的 W / A / D / Delete 等快捷键仍然可用
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(23)
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setStyleSheet(_chip_qss(kind, active))
+        btn.clicked.connect(lambda _=False, nm=name: self.set_active_class(nm))
+        return btn
+
+    def refresh_candidates(self):
+        """重建候选类别区：本图已框（按框数降序）在前，数据集常用在后。
+
+        按钮顺序同时就是数字键 1~9 的直选顺序 —— 同一只虫子反复出现时，
+        按一下数字键就切好类别，不必再翻下拉框。
+        """
+        if not hasattr(self, 'cand_img_grid'):
+            return
+        self.image_class_counts = self._count_boxes_by_class()
+        img_items = sorted(self.image_class_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        data_items = [(n, c) for n, c in
+                      sorted(self.dataset_class_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                      if n not in self.image_class_counts][:3]
+        active = self.class_combo.currentText().strip()
+
+        sig = (tuple(img_items), tuple(data_items), active)
+        if sig == self._cand_sig:
+            return                      # 内容没变，不重建（避免鼠标拖动框时按钮闪）
+        self._cand_sig = sig
+
+        self._clear_grid(self.cand_img_grid)
+        self._clear_grid(self.cand_data_grid)
+        # 数字键优先给「本图已框」；本图还没框时给「数据集常用」
+        self._key_candidates = [n for n, _ in (img_items or data_items)]
+
+        for i, (name, n) in enumerate(img_items):
+            # 本图候选 3 列：短名带 ×框数，长英文名只放名字（实测 93px 够放）
+            self.cand_img_grid.addWidget(
+                self._make_chip(name, n, 'image', name == active, i + 1), i // 3, i % 3)
+
+        for i, (name, n) in enumerate(data_items):
+            # 常用候选 3 列：只显示名字（数量在 tooltip），最多 3 个，省高度
+            number = (i + 1) if not img_items else None
+            self.cand_data_grid.addWidget(
+                self._make_chip(name, n, 'common', name == active, number), i // 3, i % 3)
+
+        if img_items:
+            self.cand_img_label.setText(f"本图已框（数字键 1~{len(img_items)} 直选）")
+        else:
+            self.cand_img_label.setText("本图已框：还没有（画完会自动出现在这里）")
+        if data_items:
+            tail = f"（数字键直选）" if not img_items else ""
+            self.cand_data_label.setText(f"数据集常用{tail}")
+        else:
+            self.cand_data_label.setText("数据集常用：先加载数据集")
+
+    def set_active_class(self, name, note=None):
+        """切换当前「目标类别」（候选按钮 / 数字键 / 沿用选中框 都走这里）"""
+        name = str(name or '').strip()
+        if not name:
+            return
+        idx = self._ensure_class(name)      # 不在类别表里就自动补进去
+        if idx >= 0:
+            self.class_combo.blockSignals(True)
+            self.class_combo.setCurrentIndex(idx)
+            self.class_combo.blockSignals(False)
+        if note:
+            self.status_label.setText(note)
+        self._cand_sig = None               # 强制重建以刷新高亮
+        self.refresh_candidates()
+        self.annotate_image_label.setFocus()   # 焦点留在图像区，不影响快捷键
+
+    def pick_candidate(self, i):
+        """数字键 1~9：直选候选类别（本图已框优先）"""
+        cands = self._key_candidates
+        if not cands:
+            self.status_label.setText("当前没有候选类别（先加载数据集或先画一个框）")
+            return
+        if i >= len(cands):
+            self.status_label.setText(f"只列出了 {len(cands)} 个候选类别")
+            return
+        name = cands[i]
+        src = "本图已框" if name in self.image_class_counts else "数据集常用"
+        self.set_active_class(name, note=f"已选类别：{name}　（{src}候选 {i + 1}）")
+
+    def adopt_selected_class(self):
+        """R 键：把当前选中框的类别设为「目标类别」，继续画同种虫子不用再选"""
+        idx = self.selected_box_index
+        if idx < 0 or idx >= len(self.boxes):
+            self.status_label.setText("R：先在图上点选一个框，再按 R 沿用它的类别")
+            return
+        name = self.boxes[idx].get('class_name', '')
+        self.set_active_class(name, note=f"已沿用选中框的类别：{name}（按 W 继续画同类）")
+
+    def on_auto_pick_toggled(self, checked):
+        """「打开图片时预选本图高频类别」开关"""
+        self.auto_pick_class = bool(checked)
+        try:
+            set_section("annotation", {"auto_pick": self.auto_pick_class})
+        except Exception:
+            pass
+
+    def _auto_pick_class_for_image(self):
+        """打开图片后，把目标类别预选成本图框数最多的那个类别。
+
+        测报灯数据一张图常是同一种虫子重复出现，预选后「W + 拖框」可直接开画。
+        返回 (类别名, 框数) 或 None。
+        """
+        if not self.auto_pick_class or not self.image_class_counts:
+            return None
+        top, n = max(sorted(self.image_class_counts.items()), key=lambda kv: kv[1])
+        if top == self.class_combo.currentText().strip():
+            return None
+        self.set_active_class(top)
+        return top, n
+
     @staticmethod
     def _label_path_for(img_path, fmt):
         """按指定格式定位已有标注文件：同目录同名 -> images/labels 兄弟目录。
@@ -525,13 +748,14 @@ class AnnotationModule:
         return None
 
     def _count_txt_labels(self, txt_path):
-        """轻量统计 YOLO txt：返回 (实例数, 类别名集合)，不读图片所以很快"""
+        """轻量统计 YOLO txt：返回 (实例数, 类别名集合, 各类别实例数)，不读图片所以很快"""
         names = set()
+        counter = {}
         count = 0
         try:
             text = Path(txt_path).read_text(encoding='utf-8', errors='ignore')
         except Exception:
-            return 0, names
+            return 0, names, counter
         for line in text.splitlines():
             parts = line.split()
             if len(parts) < 5:
@@ -541,8 +765,10 @@ class AnnotationModule:
             except ValueError:
                 continue
             count += 1
-            names.add(self.classes[cid] if 0 <= cid < len(self.classes) else f"类#{cid}")
-        return count, names
+            nm = self.classes[cid] if 0 <= cid < len(self.classes) else f"类#{cid}"
+            names.add(nm)
+            counter[nm] = counter.get(nm, 0) + 1
+        return count, names, counter
 
     def load_dataset(self):
         dataset_dir = self.dataset_dir_edit.text()
@@ -553,6 +779,7 @@ class AnnotationModule:
         img_files = sorted([p for p in path.rglob("*") if p.suffix.lower() in img_exts])
         
         self.image_list_data = []
+        dataset_counts = {}          # 全数据集各类别实例数（用于「数据集常用」候选）
         for img_path in img_files:
             # 按当前格式定位标注文件（同目录同名 -> images/labels 兄弟目录）
             label_path = self._label_path_for(img_path, self.annot_format)
@@ -564,8 +791,10 @@ class AnnotationModule:
             if label_path:
                 if self.annot_format == 'txt':
                     # TXT 只统计行数与类别，不必读图片（读尺寸会让扫描变很慢）
-                    annot_count, label_types = self._count_txt_labels(label_path)
+                    annot_count, label_types, cnt = self._count_txt_labels(label_path)
                     has_annot = annot_count > 0
+                    for k, v in cnt.items():
+                        dataset_counts[k] = dataset_counts.get(k, 0) + v
                 else:
                     has_annot = True
                     try:
@@ -575,7 +804,9 @@ class AnnotationModule:
                             if name_el is None or not (name_el.text or '').strip():
                                 continue
                             annot_count += 1
-                            label_types.add(self._resolve_class_name(name_el.text))
+                            nm = self._resolve_class_name(name_el.text)
+                            label_types.add(nm)
+                            dataset_counts[nm] = dataset_counts.get(nm, 0) + 1
                     except Exception:
                         has_annot = False
                         annot_count = 0
@@ -599,6 +830,10 @@ class AnnotationModule:
         self._scaled_key = None
         self._scaled_src = None
         self.crosshair_screen = None
+        self.dataset_class_counts = dataset_counts
+        self.image_class_counts = {}
+        self._cand_sig = None
+        self.refresh_candidates()
         self.annotate_image_label.update() # 触发重绘
         self.annotate_image_label.setFocus()
         self._update_dataset_status()
@@ -750,10 +985,16 @@ class AnnotationModule:
             else:
                 self._load_xml_boxes(data['label_path'])
 
-        self.update_annot_info_table()
+        self.refresh_candidates()   # 框集合变了 -> 本图候选类别跟着刷新
         self.btn_save_annot.setEnabled(True)
-        self.status_label.setText(f"正在标注: {data['name']}")
-        
+
+        # 本图已有标注 -> 预选该图框数最多的类别，按 W 拖框就能直接画
+        picked = self._auto_pick_class_for_image()
+        note = f"正在标注: {data['name']}"
+        if picked:
+            note += f"　·　已预选「{picked[0]}」(本图 {picked[1]} 个框)"
+        self.status_label.setText(note)
+
         # 初始视图复位
         self.reset_view_fit()
         self.save_settings()  # 记住当前编辑的图片
@@ -761,23 +1002,46 @@ class AnnotationModule:
     # ================= 优化3：视图变换与渲染 (QPainter) =================
 
     def reset_view_fit(self):
-        """重置视图以适应窗口"""
+        """重置视图以适应窗口（并回到「自适应」状态）"""
+        self.auto_fit = True
         if self.qt_pixmap is None: return
-        
+
         label_w = self.annotate_image_label.width()
         label_h = self.annotate_image_label.height()
         if label_w == 0 or label_h == 0: return # 防止除零
 
-        scale_w = label_w / self.img_width
-        scale_h = label_h / self.img_height
-        self.scale_factor = min(scale_w, scale_h) * 0.95 # 留一点边距
-        
+        # 留 2px 内边距（label 自身有 2px 描边），其余尽量铺满图像框
+        avail_w = max(1, label_w - 4)
+        avail_h = max(1, label_h - 4)
+        scale_w = avail_w / self.img_width
+        scale_h = avail_h / self.img_height
+        self.scale_factor = max(1e-6, min(scale_w, scale_h))
+
         # 居中偏移
         new_w = self.img_width * self.scale_factor
         new_h = self.img_height * self.scale_factor
         self.offset = QPoint(int((label_w - new_w) / 2), int((label_h - new_h) / 2))
-        
+
         self.annotate_image_label.update() # 触发 PaintEvent
+
+    def refit_view_if_auto(self):
+        """仍处于自适应状态时，按当前控件尺寸重新适配。
+
+        用于「切回标注页」这类场景：后台 Tab 的 label 从未被真正布局过
+        （尺寸停在默认的 640x480），必须在拿到真实尺寸后补一次适配。
+        """
+        if self.auto_fit and self.qt_pixmap is not None:
+            self.reset_view_fit()
+
+    def on_label_resize(self, event):
+        """图像框尺寸变化 -> 自适应状态下跟随重新适配"""
+        QLabel.resizeEvent(self.annotate_image_label, event)
+        self.refit_view_if_auto()
+
+    def on_label_show(self, event):
+        """页面首次显示 -> 延迟一拍补适配（此刻布局刚生效，尺寸才是真的）"""
+        QLabel.showEvent(self.annotate_image_label, event)
+        QTimer.singleShot(0, self.refit_view_if_auto)
 
     def img_to_screen(self, x, y):
         """图像坐标 -> 屏幕坐标"""
@@ -994,6 +1258,8 @@ class AnnotationModule:
         if self.qt_pixmap is None: return
 
         angle = event.angleDelta().y()
+        if angle == 0: return
+        self.auto_fit = False   # 用户手动缩放过 -> 退出自适应
         zoom_in = angle > 0
         
         old_scale = self.scale_factor
@@ -1026,6 +1292,7 @@ class AnnotationModule:
         # 右键或中键拖拽
         if event.button() == Qt.MouseButton.RightButton or event.button() == Qt.MouseButton.MiddleButton:
             self.panning = True
+            self.auto_fit = False   # 用户手动平移 -> 退出自适应
             self.last_mouse_pos = event.position().toPoint()
             self.annotate_image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
@@ -1058,13 +1325,11 @@ class AnnotationModule:
                     self.moving_box = True
                     self.drag_start_img = self.screen_to_img_float(event.position().x(), event.position().y())
                     self.drag_start_box = dict(self.boxes[idx])
-                    self.annot_info_table.selectRow(idx)  # 同步选中信息表行
                     self.annotate_image_label.update()
                     return
                 # 3. 点击空白处 -> 取消选中，并进入平移
                 if self.selected_box_index != -1:
                     self.selected_box_index = -1
-                    self.annot_info_table.clearSelection()
                     self.annotate_image_label.update()
                 self.panning = True
                 self.last_mouse_pos = event.position().toPoint()
@@ -1082,6 +1347,8 @@ class AnnotationModule:
             delta = event.position().toPoint() - self.last_mouse_pos
             self.offset += delta
             self.last_mouse_pos = event.position().toPoint()
+            if not delta.isNull():
+                self.auto_fit = False   # 真的拖动了才算用户接管视角（点空白取消选中不算）
             self.annotate_image_label.update()
             return
 
@@ -1184,8 +1451,7 @@ class AnnotationModule:
             self.drag_start_box = None
             self.drag_start_img = None
             if changed:
-                self.is_modified = True
-                self.update_annot_info_table()
+                self.is_modified = True   # 只挪了位置，候选类别不受影响
             self.annotate_image_label.update()
             return
 
@@ -1213,7 +1479,7 @@ class AnnotationModule:
                     'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2
                 })
                 self.is_modified = True # 标记已修改
-                self.update_annot_info_table()
+                self.refresh_candidates()   # 新框立刻进入「本图已框」候选
                 # 更新列表显示数量
                 if self.last_selected_row >= 0:
                     self.image_list_data[self.last_selected_row]['annot_count'] = len(self.boxes)
@@ -1228,18 +1494,30 @@ class AnnotationModule:
         self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
         self.start_point = None
         self.current_box = None
-        self.status_label.setText(
-            "模式: 浏览 (W 绘制, A/D 翻页, 点击框选中/拖动移动/拖动手柄缩放, 右键拖拽, 滚轮缩放)"
-        )
+        self.status_label.setText(STATUS_BROWSE)
 
     # ================= 新增：键盘快捷键与翻页 =================
 
     def on_key_press(self, event):
         """图像区域键盘事件：
         W 进入/退出绘制模式，A/D 上一张/下一张（←/→ 同样可用），
-        Delete 删除选中框，C 十字辅助线，Esc 取消
+        Delete 删除选中框，C 十字辅助线，Esc 取消，
+        数字键 1~9 直选候选类别，R 沿用选中框的类别
         """
         key = event.key()
+        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+        # 数字键：直选候选类别（1~9），比翻下拉框快得多
+        txt = event.text()
+        if txt and txt.isdigit() and txt != '0' and not ctrl and not alt:
+            self.pick_candidate(int(txt) - 1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_R and not ctrl:
+            # 沿用当前选中框的类别，继续画同一种虫子
+            self.adopt_selected_class()
+            event.accept()
+            return
         if key == Qt.Key.Key_A or key == Qt.Key.Key_Left:
             self.go_prev_image()
             event.accept()
@@ -1267,7 +1545,6 @@ class AnnotationModule:
             self.cancel_drawing()
             if self.selected_box_index != -1:
                 self.selected_box_index = -1
-                self.annot_info_table.clearSelection()
                 self.annotate_image_label.update()
             event.accept()
             return
@@ -1300,48 +1577,53 @@ class AnnotationModule:
         if item:
             self.image_list.scrollToItem(item)
 
-    def on_annot_info_item_changed(self, item):
-        """标注信息表内容被修改时同步到 boxes（主要用于类别修改）"""
-        if self._updating_table:
+    # ===== 单个框改类别（原「标注信息」表的功能，改为双击图上的框） =====
+
+    def change_box_class(self, row, new_name):
+        """把第 row 个框的类别改成 new_name，返回是否真的改了"""
+        new_name = str(new_name or '').strip()
+        if not (0 <= row < len(self.boxes)) or not new_name:
+            return False
+        if new_name not in self.classes:
+            self._ensure_class(new_name)      # 不在类别表里就自动补进去
+        box = self.boxes[row]
+        if box.get('class_name') == new_name:
+            return False
+        box['class_name'] = new_name
+        box['class_id'] = self._class_id_of(box)
+        self.is_modified = True
+        self.refresh_candidates()             # 类别变了，候选区跟着刷新
+        self.annotate_image_label.update()
+        # 同步左侧图像列表的「种类」列
+        if self.last_selected_row >= 0:
+            label_types = sorted(set(b['class_name'] for b in self.boxes))
+            self.image_list_data[self.last_selected_row]['label_types'] = label_types
+            self.image_list.setItem(self.last_selected_row, 3, QTableWidgetItem(",".join(label_types)))
+        self.status_label.setText(f"已把第 {row + 1} 个框的类别改为：{new_name}")
+        return True
+
+    def on_mouse_double_click(self, event):
+        """双击图上的框 -> 弹窗改这个框的类别（替代原「标注信息」表）"""
+        if self.qt_pixmap is None or self.drawing:
             return
-        row = item.row()
-        col = item.column()
-        if row < 0 or row >= len(self.boxes):
+        idx = self.hit_test_box(event.position().x(), event.position().y())
+        if idx < 0:
+            self.status_label.setText("双击要落在框上才能改类别")
             return
-        if col == 0:  # 类别列
-            new_name = item.text().strip()
-            if new_name in self.classes:
-                cid = self.classes.index(new_name)
-                box = self.boxes[row]
-                if box['class_id'] != cid:
-                    box['class_id'] = cid
-                    box['class_name'] = new_name
-                    self.is_modified = True
-                    self.annotate_image_label.update()
-                    # 同步左侧图像列表的「种类」列
-                    if self.last_selected_row >= 0:
-                        label_types = sorted(set(b['class_name'] for b in self.boxes))
-                        self.image_list_data[self.last_selected_row]['label_types'] = label_types
-                        self.image_list.setItem(self.last_selected_row, 3, QTableWidgetItem(",".join(label_types)))
-            else:
-                # 非法输入时还原为原类别
-                item.setText(self.boxes[row]['class_name'])
+        self.selected_box_index = idx
+        self.annotate_image_label.update()
+        if not self.classes:
+            self.status_label.setText("还没有加载类别表，无法改类别")
+            return
+        cur = self.boxes[idx].get('class_name', '')
+        name, ok = QInputDialog.getItem(
+            self.parent, f"框 #{idx + 1} 的类别", "改为：",
+            list(self.classes), self.classes.index(cur) if cur in self.classes else 0, True)
+        if ok and name:
+            self.change_box_class(idx, name)
+        event.accept()
 
     # ================= 其他功能 =================
-
-    def update_annot_info_table(self):
-        self._updating_table = True
-        self.annot_info_table.blockSignals(True)
-        self.annot_info_table.setRowCount(len(self.boxes))
-        for i, box in enumerate(self.boxes):
-            self.annot_info_table.setItem(i, 0, QTableWidgetItem(box['class_name']))
-            for j, key in enumerate(['x1', 'y1', 'x2', 'y2']):
-                item = QTableWidgetItem(str(box[key]))
-                # 坐标列只读（位置/大小请在图上拖拽修改）
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.annot_info_table.setItem(i, j + 1, item)
-        self.annot_info_table.blockSignals(False)
-        self._updating_table = False
 
     def update_image_list_ui_item(self, row):
         """仅更新列表中的单行，避免全量刷新"""
@@ -1361,24 +1643,17 @@ class AnnotationModule:
             # 进入绘制模式时取消当前框选中，避免手柄干扰
             if self.selected_box_index != -1:
                 self.selected_box_index = -1
-                self.annot_info_table.clearSelection()
                 self.annotate_image_label.update()
             self.annotate_image_label.setCursor(Qt.CursorShape.CrossCursor)
             self.status_label.setText("模式: 绘制中 (按住左键拖动，再按 W 退出)")
         else:
             self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
-            self.status_label.setText(
-                "模式: 浏览 (W 绘制, A/D 翻页, 点击框选中/拖动移动/拖动手柄缩放, 右键拖拽, 滚轮缩放)"
-            )
+            self.status_label.setText(STATUS_BROWSE)
 
     def delete_selected_box(self):
-        row = self.annot_info_table.currentRow()
+        row = self.selected_box_index
         if row < 0 or row >= len(self.boxes):
-            # 表格未选中时，回退到图上选中的框
-            if self.selected_box_index >= 0 and self.selected_box_index < len(self.boxes):
-                row = self.selected_box_index
-            else:
-                return
+            return
         del self.boxes[row]
         # 维护选中索引
         if self.selected_box_index >= row:
@@ -1386,7 +1661,7 @@ class AnnotationModule:
         if self.selected_box_index >= len(self.boxes):
             self.selected_box_index = -1
         self.is_modified = True
-        self.update_annot_info_table()
+        self.refresh_candidates()   # 删框后候选区同步
         self.annotate_image_label.update()
         if self.last_selected_row >= 0:
             self.image_list_data[self.last_selected_row]['annot_count'] = len(self.boxes)
@@ -1397,9 +1672,8 @@ class AnnotationModule:
         if QMessageBox.question(self.parent, "确认", "确定清空当前图片所有标注？") == QMessageBox.StandardButton.Yes:
             self.boxes = []
             self.selected_box_index = -1
-            self.annot_info_table.clearSelection()
             self.is_modified = True
-            self.update_annot_info_table()
+            self.refresh_candidates()
             self.annotate_image_label.update()
             if self.last_selected_row >= 0:
                 self.image_list_data[self.last_selected_row]['annot_count'] = 0

@@ -227,6 +227,37 @@ def human(n):
     return f"{n / 1048576:,.0f} MB"
 
 
+def replace_with_retry(src: Path, dst: Path, tries: int = 8, delay: float = 1.5):
+    """把 src 改名/覆盖到 dst，遇到「拒绝访问」重试。
+
+    Windows 上刚写完的大文件（几百 MB 的 payload.zip）常被 Defender 实时扫描
+    或索引服务**短暂持有句柄**，这时 `Path.replace` 会报
+    `PermissionError: [WinError 5] 拒绝访问`（实测在 273MB 的载荷上必现一次），
+    而文件内容其实完好。退避重试几次通常就过了；再不行就删掉目标再改名，
+    最后退回 shutil.move(cover)。全程不做批量删除，不触碰沙箱删除额度。
+    """
+    last = None
+    for i in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except OSError as e:          # PermissionError 是 OSError 子类
+            last = e
+            time.sleep(delay)
+    try:
+        if dst.exists():
+            dst.unlink()              # 单个文件，不是批量删除
+        src.replace(dst)
+        return
+    except OSError as e:
+        last = e
+    try:
+        shutil.move(str(src), str(dst))
+        return
+    except OSError:
+        raise last
+
+
 # 同一次运行里只提示一次"怎么清理旧产物"
 _hinted = {"stale": False}
 
@@ -336,7 +367,7 @@ def make_payload(src_dir: Path, out_zip: Path):
             if p.is_file():
                 z.write(p, p.relative_to(src_dir))
                 n += 1
-    tmp.replace(out_zip)
+    replace_with_retry(tmp, out_zip)
     print(f"  载荷: {out_zip.name}  {human(out_zip.stat().st_size)}  "
           f"({n} 个文件, {time.time() - t0:.0f}s)")
     return out_zip

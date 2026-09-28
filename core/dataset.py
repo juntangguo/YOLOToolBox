@@ -33,24 +33,28 @@ from PyQt6.QtWidgets import (
     QSplitter, QPlainTextEdit,
 )
 
-from .utils import ZoomableImageLabel
+from .utils import ZoomableImageLabel, set_variant
+from . import theme
 
 # ---------------------------------------------------------------------------
 # 常量与颜色
 # ---------------------------------------------------------------------------
 IMG_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tif', '.tiff'}
 
-# 深色主题下清晰可辨的类别色盘（预览框 / 分布图共用）
-PALETTE = [
-    '#00bcd4', '#ffb74d', '#81c784', '#e57373', '#ba68c8', '#ffd54f',
-    '#4fc3f7', '#f06292', '#aed581', '#ff8a65', '#90a4ae', '#7986cb',
-    '#4dd0e1', '#fff176', '#ce93d8',
-]
+# 类别色盘分两套：预览框画在**深色画布**上（要亮），分布图条画在**浅色面板**上（要深）。
+# 混用会出现「浅黄条在白底上看不见」这类问题。
+PALETTE = theme.PALETTE            # 深色画布上的叠加框
+CHART_PALETTE = theme.PALETTE_LIGHT  # 浅色面板上的条形图
 
 
 def class_color(name):
-    """按类别名稳定取色（同一类跨预览/图表颜色一致）"""
+    """预览框取色（深色画布用）"""
     return PALETTE[sum(ord(c) for c in str(name)) % len(PALETTE)]
+
+
+def chart_color(name):
+    """分布图取色（浅色面板用）"""
+    return CHART_PALETTE[sum(ord(c) for c in str(name)) % len(CHART_PALETTE)]
 
 
 def _name_from_id(cid, class_names=None):
@@ -297,10 +301,10 @@ class ClassBarChart(QWidget):
         p = QPainter(self)
         try:
             w = self.width()
-            # 深色底（滚入滚动区后仍与主题一致）
-            p.fillRect(self.rect(), QColor('#14161a'))
+            # 面板底色取自主题（滚入滚动区后仍与主题一致）
+            p.fillRect(self.rect(), QColor(theme.SURFACE))
             if not self._data:
-                p.setPen(QColor('#666'))
+                p.setPen(QColor(theme.TEXT_MUTE))
                 p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "暂无数据")
                 return
             data = self._data
@@ -316,18 +320,18 @@ class ClassBarChart(QWidget):
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             for name, objs, imgs in data:
                 # 类别名（超长省略）
-                p.setPen(QColor('#cfd8dc'))
+                p.setPen(QColor(theme.TEXT))
                 elided = fm.elidedText(str(name), Qt.TextElideMode.ElideRight, name_w - 4)
                 p.drawText(QRectF(10, y, name_w - 4, row_h),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
                 # 色条
                 bw = max(4, int(bar_w_max * objs / max_objs))
-                col = QColor(class_color(str(name)))
+                col = QColor(chart_color(str(name)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(col)
                 p.drawRoundedRect(QRectF(bar_x0, y + row_h * 0.22, bw, row_h * 0.56), 3, 3)
                 # 计数
-                p.setPen(QColor('#eceff1'))
+                p.setPen(QColor(theme.TEXT_SUB))
                 p.drawText(QRectF(bar_x0 + bar_w_max + 2, y, cnt_w - 2, row_h),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                            f"{objs} 框 · {imgs} 图")
@@ -432,6 +436,16 @@ class DatasetModule:
         self._loading = False
 
     # ================= UI =================
+    @staticmethod
+    def _section_label(layout, text):
+        """卡片内的小节标题（把子区块并进同一张卡片时用，少一层分组边框）"""
+        lab = QLabel(text)
+        lab.setStyleSheet(
+            f"color:{theme.TEXT_SUB};font-size:{theme.FS_SMALL}px;font-weight:600;"
+            f"background:transparent;padding-top:8px;")
+        layout.addWidget(lab)
+        return lab
+
     def init_ui(self, tab_dataset):
         # 整体纵向：上=左栏+中央两栏，下=底部日志
         outer = QVBoxLayout(tab_dataset)
@@ -452,6 +466,7 @@ class DatasetModule:
         g_src = QGroupBox("数据集来源")
         v = QVBoxLayout(g_src)
         self.btn_open_folder = QPushButton("📂 打开数据集文件夹")
+        set_variant(self.btn_open_folder, "primary")
         self.btn_open_folder.clicked.connect(self.choose_folder)
         v.addWidget(self.btn_open_folder)
         self.edit_root = QLineEdit()
@@ -462,26 +477,26 @@ class DatasetModule:
         self.btn_rescan.setEnabled(False)
         self.btn_rescan.clicked.connect(self._do_scan)
         v.addWidget(self.btn_rescan)
-        left.addWidget(g_src)
 
-        # 2) 类别名列表（可选，回译/导出所需）
-        g_names = QGroupBox("类别名列表（可选）")
-        v = QVBoxLayout(g_names)
+        # 类别名列表（可选）：原来单占一个分组框（只有一个按钮 + 一句说明），
+        # 属于空壳分组，并进「数据集来源」同一张卡片，少一层边框。
+        self._section_label(v, "类别名列表（可选）")
         h = QHBoxLayout()
         self.edit_names = QLineEdit()
         self.edit_names.setReadOnly(True)
         self.edit_names.setPlaceholderText("未加载")
         self.btn_names = QPushButton("…")
         self.btn_names.setFixedWidth(34)
+        self.btn_names.setToolTip("加载类别名列表（.txt / data.yaml names），用于回译数字名")
         self.btn_names.clicked.connect(self.load_class_names)
         h.addWidget(self.edit_names, 1)
         h.addWidget(self.btn_names)
         v.addLayout(h)
         note = QLabel("用于回译历史数字名 / 输出 data.yaml names；含 txt 或数字 xml 时必须加载")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#8a949c;font-size:12px;")
+        note.setStyleSheet(f"color:{theme.TEXT_MUTE};font-size:{theme.FS_SMALL}px;background:transparent;")
         v.addWidget(note)
-        left.addWidget(g_names)
+        left.addWidget(g_src)
 
         # 3) 统计总览
         g_sum = QGroupBox("统计总览")
@@ -511,7 +526,8 @@ class DatasetModule:
         v.addWidget(self.filter_combo)
         self.filter_state_label = QLabel("")
         self.filter_state_label.setWordWrap(True)
-        self.filter_state_label.setStyleSheet("color:#00bcd4;font-size:12px;")
+        self.filter_state_label.setStyleSheet(
+            f"color:{theme.ACCENT};font-size:{theme.FS_SMALL}px;background:transparent;")
         v.addWidget(self.filter_state_label)
         self.chk_focus = QCheckBox("🎯 自动居中放大到该类标注")
         self.chk_focus.setChecked(True)
@@ -547,11 +563,13 @@ class DatasetModule:
         h.addWidget(self.btn_sample, 1)
         v.addLayout(h)
         self.btn_clear_sample = QPushButton("× 重置抽样，显示全部")
+        set_variant(self.btn_clear_sample, "ghost")
         self.btn_clear_sample.clicked.connect(self._clear_sample)
         self.btn_clear_sample.setEnabled(False)
         v.addWidget(self.btn_clear_sample)
         self.sample_state_label = QLabel("")
-        self.sample_state_label.setStyleSheet("color:#ffb74d;font-size:12px;")
+        self.sample_state_label.setStyleSheet(
+            f"color:{theme.WARN};font-size:{theme.FS_SMALL}px;background:transparent;")
         v.addWidget(self.sample_state_label)
         left.addWidget(g_filter)
         left.addStretch(1)
@@ -572,12 +590,9 @@ class DatasetModule:
         # 因此高度方向仍会正确出现滚动条（原来设 False，控件宽度塌成 0，图根本没画出来）
         self.chart_scroll.setWidgetResizable(True)
         self.chart_scroll.setStyleSheet(
-            "QScrollArea{background:transparent;border:1px solid #2c2f36;border-radius:6px;}"
-            "QScrollBar:vertical{background:#1e1e1e;width:10px;margin:0;border-radius:5px;}"
-            "QScrollBar::handle:vertical{background:#4a5560;min-height:24px;border-radius:5px;}"
-            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
-            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}")
-        self.chart_scroll.viewport().setStyleSheet("background:#14161a;")
+            f"QScrollArea{{background:transparent;border:1px solid {theme.BORDER};"
+            f"border-radius:{theme.R_CTRL}px;}}")
+        self.chart_scroll.viewport().setStyleSheet(f"background:{theme.SURFACE};")
         self.chart = ClassBarChart()
         self.chart_scroll.setWidget(self.chart)
         cv_.addWidget(self.chart_scroll)
@@ -602,7 +617,8 @@ class DatasetModule:
         rl = QVBoxLayout(right_pane)
         rl.setContentsMargins(0, 0, 0, 0)
         self.preview_name_label = QLabel("在左侧表格选择图片预览")
-        self.preview_name_label.setStyleSheet("color:#8a949c;font-size:13px;")
+        self.preview_name_label.setStyleSheet(
+            f"color:{theme.TEXT_SUB};font-size:{theme.FS}px;background:transparent;")
         self.preview_name_label.setWordWrap(True)
         rl.addWidget(self.preview_name_label)
 
@@ -610,18 +626,22 @@ class DatasetModule:
         nav = QHBoxLayout()
         nav.setSpacing(6)
         self.btn_prev = QPushButton("◀ 上一张")
+        set_variant(self.btn_prev, "ghost")
         self.btn_prev.setToolTip("上一张（筛选结果内）")
         self.btn_prev.clicked.connect(lambda: self._goto(-1))
         self.btn_next = QPushButton("下一张 ▶")
+        set_variant(self.btn_next, "ghost")
         self.btn_next.setToolTip("下一张（筛选结果内）")
         self.btn_next.clicked.connect(lambda: self._goto(1))
         self.nav_label = QLabel("0 / 0")
         self.nav_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.nav_label.setStyleSheet("color:#8a949c;font-size:12px;")
+        self.nav_label.setStyleSheet(
+            f"color:{theme.TEXT_SUB};font-size:{theme.FS_SMALL}px;background:transparent;")
         self.btn_refocus = QPushButton("🎯 聚焦")
         self.btn_refocus.setToolTip("重新居中放大到当前筛选类别的标注框")
         self.btn_refocus.clicked.connect(self._refocus)
         self.btn_fitview = QPushButton("⤢ 整图")
+        set_variant(self.btn_fitview, "ghost")
         self.btn_fitview.setToolTip("恢复整图适应窗口")
         self.btn_fitview.clicked.connect(self._fit_view)
         nav.addWidget(self.btn_prev)
@@ -645,8 +665,10 @@ class DatasetModule:
         self.log_edit.setReadOnly(True)
         self.log_edit.setMaximumHeight(88)
         self.log_edit.setStyleSheet(
-            "QPlainTextEdit{background:#14161a;color:#b8c4cc;font-size:12px;"
-            "border:1px solid #333;border-radius:6px;font-family:Consolas,'Microsoft YaHei';}")
+            f"QPlainTextEdit{{background:#fbfcfe;color:{theme.TEXT_SUB};"
+            f"font-size:{theme.FS_SMALL}px;border:1px solid {theme.BORDER};"
+            f"border-radius:{theme.R_CTRL}px;"
+            f"font-family:Consolas,'Microsoft YaHei';}}")
         self.log_edit.setPlaceholderText("运行日志：扫描、导出进度与问题将显示在这里")
         outer.addWidget(self.log_edit)
 
@@ -885,7 +907,7 @@ class DatasetModule:
                 st.setForeground(QColor('#4caf50'))
             elif s['fmt'] == 'txt':
                 st = QTableWidgetItem("TXT")
-                st.setForeground(QColor('#00bcd4'))
+                st.setForeground(QColor(theme.ACCENT))
             else:
                 st = QTableWidgetItem("无")
                 st.setForeground(QColor('#888'))
@@ -918,12 +940,12 @@ class DatasetModule:
             return
         s = self.stats
         html = (f"📷 图像 <b>{s['imgs']}</b>　🏷️ 已标注 <b>{s['labeled']}</b>"
-                f"　<span style='color:#ffb74d'>空标 {s['empty_label']}</span>"
-                f"　<span style='color:#8a949c'>无标 {s['unlabeled']}</span><br>"
+                f"　<span style='color:{theme.WARN}'>空标 {s['empty_label']}</span>"
+                f"　<span style='color:{theme.TEXT_MUTE}'>无标 {s['unlabeled']}</span><br>"
                 f"📦 实例 <b>{s['objs']}</b>　平均 <b>{s['mean']:.2f}</b>/带标注图<br>"
                 f"🧩 类别 <b>{s['classes']}</b>　格式 XML {s['xml']} · TXT {s['txt']}")
         if s['has_digit']:
-            html += ("<br><span style='color:#ffb74d'>⚠ 含未解析的数字名/纯 id 标注："
+            html += (f"<br><span style='color:{theme.WARN}'>⚠ 含未解析的数字名/纯 id 标注："
                      "加载「类别名列表」后可回译为中文</span>")
         self.summary_label.setText(html)
 

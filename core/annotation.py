@@ -8,7 +8,8 @@ from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVB
                              QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog)
 from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
 from PyQt6.QtGui import QColor, QImage, QPixmap, QCursor, QPainter, QPen
-from .utils import cv_img_to_qt, imread_unicode
+from .utils import cv_img_to_qt, imread_unicode, set_variant
+from . import theme
 from .settings import get_section, set_section
 from .dataset import read_txt_objects
 
@@ -19,22 +20,31 @@ STATUS_BROWSE = ("模式: 浏览 (W 绘制, 1~9 选候选类别, R 沿用选中�
 
 
 def _chip_qss(kind, active):
-    """候选类别「小药丸」按钮的样式（深色主题；active = 当前目标类别）
+    """候选类别「小药丸」按钮的样式（浅色主题；active = 当前目标类别）
 
-    字号 11px：实测（QFontMetrics）DOTA 那类长英文类名在 2/3 列布局下刚好放得下。
+    用两列布局（见 refresh_candidates），单个药丸约 140px，12px 字号下
+    6 个汉字 + 「×框数」放得下；再长的类名走 tooltip。
     """
+    base = (f"QPushButton{{border-radius:11px;padding:1px 8px;"
+            f"font-size:{theme.FS_SMALL}px;font-weight:normal;}}")
     if active:
-        return ("QPushButton{background-color:#00bcd4;color:#08262d;border:1px solid #00e5ff;"
-                "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:bold;}")
+        # 当前目标类别：实心主色，一眼看到现在画的是哪一类
+        return (f"QPushButton{{background-color:{theme.ACCENT};color:{theme.TEXT_ON_ACCENT};"
+                f"border:1px solid {theme.ACCENT};border-radius:11px;padding:1px 8px;"
+                f"font-size:{theme.FS_SMALL}px;font-weight:600;}}")
     if kind == 'image':
-        # 本图已框：青色边框，最醒目
-        return ("QPushButton{background-color:#12333d;color:#8fe9ff;border:1px solid #2b6d7d;"
-                "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:normal;}"
-                "QPushButton:hover{background-color:#1a4a58;border-color:#00bcd4;}")
-    # 数据集常用：低饱和灰，不与本图候选抢注意力
-    return ("QPushButton{background-color:#2d3339;color:#c9d4dc;border:1px solid #3d4852;"
-            "border-radius:10px;padding:1px 5px;font-size:11px;font-weight:normal;}"
-            "QPushButton:hover{background-color:#38424b;border-color:#7f8c99;}")
+        # 本图已框：主色描边，比「数据集常用」醒目
+        return (f"QPushButton{{background-color:{theme.SURFACE};color:{theme.ACCENT};"
+                f"border:1px solid {theme.ACCENT};border-radius:11px;padding:1px 8px;"
+                f"font-size:{theme.FS_SMALL}px;font-weight:normal;}}"
+                f"QPushButton:hover{{background-color:{theme.ACCENT_SOFT};}}")
+    # 数据集常用：低调灰边，不跟本图候选抢注意力
+    return (f"QPushButton{{background-color:{theme.SURFACE};color:{theme.TEXT_SUB};"
+            f"border:1px solid {theme.BORDER_STRONG};border-radius:11px;padding:1px 8px;"
+            f"font-size:{theme.FS_SMALL}px;font-weight:normal;}}"
+            f"QPushButton:hover{{background-color:{theme.SURFACE_ALT};color:{theme.ACCENT};"
+            f"border-color:{theme.ACCENT};}}")
+
 
 
 class AnnotationModule:
@@ -129,6 +139,7 @@ class AnnotationModule:
         classes_layout.addWidget(btn_classes)
 
         self.btn_load_dataset = QPushButton("📂 加载数据集")
+        set_variant(self.btn_load_dataset, "primary")
         self.btn_load_dataset.clicked.connect(self.load_dataset)
 
         # 标注格式开关：切换后按该格式重新扫描数据集，保存也写成对应格式
@@ -143,7 +154,7 @@ class AnnotationModule:
         self.format_combo.currentIndexChanged.connect(self.on_annot_format_changed)
 
         self.format_hint = QLabel("保存为同名 .xml")
-        self.format_hint.setStyleSheet("color: #999999; font-size: 11px;")
+        self.format_hint.setStyleSheet(f"color: {theme.TEXT_MUTE}; font-size: {theme.FS_MICRO}px;")
 
         dataset_form.addRow("数据集目录:", dataset_layout)
         dataset_form.addRow("类别文件:", classes_layout)
@@ -156,8 +167,8 @@ class AnnotationModule:
         img_list_group = QGroupBox("图像列表")
         img_list_layout = QVBoxLayout()
         self.image_list = QTableWidget()
-        self.image_list.setColumnCount(4)
-        self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量", "种类"])
+        self.image_list.setColumnCount(3)
+        self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量"])
         self.image_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.image_list.verticalHeader().setVisible(False)
         self.image_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -174,13 +185,13 @@ class AnnotationModule:
         cand_layout.setSpacing(4)
 
         self.cand_img_label = QLabel("本图已框：还没有")
-        self.cand_img_label.setStyleSheet("color: #8a949c; font-size: 11px;")
+        self.cand_img_label.setStyleSheet(f"color: {theme.TEXT_MUTE}; font-size: {theme.FS_MICRO}px;")
         self.cand_img_grid = QGridLayout()
         self.cand_img_grid.setContentsMargins(0, 0, 0, 0)
         self.cand_img_grid.setSpacing(4)
 
         self.cand_data_label = QLabel("数据集常用：未统计")
-        self.cand_data_label.setStyleSheet("color: #8a949c; font-size: 11px;")
+        self.cand_data_label.setStyleSheet(f"color: {theme.TEXT_MUTE}; font-size: {theme.FS_MICRO}px;")
         self.cand_data_grid = QGridLayout()
         self.cand_data_grid.setContentsMargins(0, 0, 0, 0)
         self.cand_data_grid.setSpacing(4)
@@ -228,13 +239,16 @@ class AnnotationModule:
         annotate_tools_layout.addWidget(self.class_combo)
 
         tools_btn_layout = QHBoxLayout()
+        tools_btn_layout.setSpacing(6)
         self.btn_draw_box = QPushButton("📏 绘制框(W)")
         self.btn_draw_box.setToolTip("进入/退出绘制模式，快捷键：W\nA / D 切换上一张、下一张")
-        self.btn_draw_box.setCheckable(True)
+        self.btn_draw_box.setCheckable(True)   # 开关型：用默认带边框样式，选中态才明显
         self.btn_draw_box.clicked.connect(self.enable_draw_box)
         self.btn_delete_box = QPushButton("🗑️ 删除框")
+        set_variant(self.btn_delete_box, "danger")
         self.btn_delete_box.clicked.connect(self.delete_selected_box)
         self.btn_clear_all = QPushButton("🧹 清空所有")
+        set_variant(self.btn_clear_all, "danger")
         self.btn_clear_all.clicked.connect(self.clear_all_boxes)
         tools_btn_layout.addWidget(self.btn_draw_box)
         tools_btn_layout.addWidget(self.btn_delete_box)
@@ -242,6 +256,7 @@ class AnnotationModule:
         annotate_tools_layout.addLayout(tools_btn_layout)
 
         self.btn_save_annot = QPushButton("💾 保存标注 (Ctrl+S)")
+        set_variant(self.btn_save_annot, "primary")   # 标注过程中最高频的主操作
         self.btn_save_annot.setEnabled(False)
         self.btn_save_annot.clicked.connect(self.save_annotation)
         # 绑定快捷键
@@ -251,11 +266,13 @@ class AnnotationModule:
         
         # 添加复位视图按钮
         self.btn_reset_view = QPushButton("🔄 复位视图")
+        set_variant(self.btn_reset_view, "ghost")
         self.btn_reset_view.clicked.connect(self.reset_view_fit)
         annotate_tools_layout.addWidget(self.btn_reset_view)
 
         # 十字辅助线开关（labelImg 风格，贯穿整幅图像，便于精准贴边）
         self.btn_crosshair = QPushButton("✛ 十字辅助线 (C)")
+        set_variant(self.btn_crosshair, "ghost")
         self.btn_crosshair.setCheckable(True)
         self.btn_crosshair.setChecked(True)
         self.btn_crosshair.setToolTip(
@@ -298,10 +315,12 @@ class AnnotationModule:
             annotate_layout = QVBoxLayout()
             annotate_layout.setObjectName("annotate_display_layout")
 
-            # 图像显示 Label
+            # 图像显示 Label（画布保持深色视口：框线/十字线在它上面才够清楚）
             self.annotate_image_label = QLabel("请加载数据集\n(滚轮缩放，右键拖拽)")
             self.annotate_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.annotate_image_label.setStyleSheet("background-color: #2b2b2b; border: 2px solid #555; border-radius: 4px;")
+            self.annotate_image_label.setStyleSheet(
+                f"background-color: {theme.CANVAS};"
+                f" border: 1px solid {theme.CANVAS_BORDER}; border-radius: {theme.R_CTRL}px;")
             
             # 开启鼠标追踪
             self.annotate_image_label.setMouseTracking(True)
@@ -326,10 +345,13 @@ class AnnotationModule:
             self.annotate_image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             annotate_layout.addWidget(self.annotate_image_label)
 
-            # 状态栏
+            # 状态栏（浅色药丸：主色字 + 极淡底，不抢图像区的注意力）
             status_layout = QHBoxLayout()
             self.status_label = QLabel("就绪")
-            self.status_label.setStyleSheet("color: #00bcd4; font-weight: bold; border: 1px solid #444; border-radius: 3px; padding: 2px 8px; background-color: rgba(50, 50, 50, 0.8);")
+            self.status_label.setStyleSheet(
+                f"color:{theme.ACCENT};font-weight:600;border:1px solid {theme.BORDER};"
+                f"border-radius:{theme.R_CTRL}px;padding:3px 10px;"
+                f"background-color:{theme.SURFACE};font-size:{theme.FS_SMALL}px;")
             self.status_label.setContentsMargins(0, 5, 0, 5)  # 减少上下边距
             status_layout.addWidget(self.status_label)
             status_layout.addStretch()
@@ -339,12 +361,12 @@ class AnnotationModule:
             annotate_layout.addLayout(status_layout)
             annotate_layout.setAlignment(status_layout, Qt.AlignmentFlag.AlignBottom)
             
-            # 为整个标注区域添加边框
+            # 右侧显示区容器（背景透明，让画布自己带边框，避免双层描边）
             annotate_layout.setContentsMargins(5, 5, 5, 5)
             annotate_widget = QWidget()
             annotate_widget.setObjectName("annotate_widget")
             annotate_widget.setLayout(annotate_layout)
-            annotate_widget.setStyleSheet("border: 2px solid #666; border-radius: 6px; background-color: #222;")
+            annotate_widget.setStyleSheet("background-color: transparent;")
             layout.addWidget(annotate_widget)
         else:
             # 查找并重置现有组件
@@ -603,11 +625,11 @@ class AnnotationModule:
     def _make_chip(self, name, count, kind, active, number=None):
         """候选类别小按钮：点击 = 把该类别设为当前「目标类别」
 
-        数量后缀只在类名较短时显示（中/短名 3 列也放得下）；
-        DOTA 那种长英文类名就只显示名字，数量放 tooltip —— 见 probe_chip_width 实测。
+        两列布局下每个药丸约 140px，6 个汉字 + 「×框数」放得下；
+        更长的类名（如 DOTA 的长英文名）只显示名字，数量放 tooltip。
         """
         show_count = len(name) <= 6
-        text = self._chip_text(name, 13)
+        text = self._chip_text(name, 8)
         btn = QPushButton(f"{text} ×{count}" if show_count else text)
         tip = f"{name}\n" + ("本图已框" if kind == 'image' else "数据集共") + f" {count} 个框"
         if number:
@@ -649,15 +671,15 @@ class AnnotationModule:
         self._key_candidates = [n for n, _ in (img_items or data_items)]
 
         for i, (name, n) in enumerate(img_items):
-            # 本图候选 3 列：短名带 ×框数，长英文名只放名字（实测 93px 够放）
+            # 本图候选 2 列：给类名留够宽度（3 列时中文名会被硬截断，认不出来）
             self.cand_img_grid.addWidget(
-                self._make_chip(name, n, 'image', name == active, i + 1), i // 3, i % 3)
+                self._make_chip(name, n, 'image', name == active, i + 1), i // 2, i % 2)
 
         for i, (name, n) in enumerate(data_items):
-            # 常用候选 3 列：只显示名字（数量在 tooltip），最多 3 个，省高度
+            # 与「本图已框」同为 2 列，保证药丸宽度一致（宽度不够中文名会被截断）
             number = (i + 1) if not img_items else None
             self.cand_data_grid.addWidget(
-                self._make_chip(name, n, 'common', name == active, number), i // 3, i % 3)
+                self._make_chip(name, n, 'common', name == active, number), i // 2, i % 2)
 
         if img_items:
             self.cand_img_label.setText(f"本图已框（数字键 1~{len(img_items)} 直选）")
@@ -856,13 +878,18 @@ class AnnotationModule:
     def update_image_list_ui(self):
         self.image_list.setRowCount(len(self.image_list_data))
         for i, data in enumerate(self.image_list_data):
-            self.image_list.setItem(i, 0, QTableWidgetItem(data['name']))
+            name_item = QTableWidgetItem(data['name'])
+            # 「种类」不再单占一列（列太窄会挤成看不清的竖排），改挂到行提示里
+            types = "、".join(data['label_types']) if data['label_types'] else "无"
+            name_item.setToolTip(f"{data['name']}\n标注类别：{types}")
+            self.image_list.setItem(i, 0, name_item)
             item_status = QTableWidgetItem("是" if data['has_annotation'] else "否")
-            item_status.setForeground(QColor("#4caf50") if data['has_annotation'] else QColor("#ff9800"))
+            item_status.setForeground(QColor(theme.OK if data['has_annotation'] else theme.TEXT_MUTE))
             item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.image_list.setItem(i, 1, item_status)
-            self.image_list.setItem(i, 2, QTableWidgetItem(str(data['annot_count'])))
-            self.image_list.setItem(i, 3, QTableWidgetItem(",".join(data['label_types'])))
+            count_item = QTableWidgetItem(str(data['annot_count']))
+            count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.image_list.setItem(i, 2, count_item)
 
     # ================= 优化2：切换图片与未保存检测 =================
 
@@ -1594,11 +1621,14 @@ class AnnotationModule:
         self.is_modified = True
         self.refresh_candidates()             # 类别变了，候选区跟着刷新
         self.annotate_image_label.update()
-        # 同步左侧图像列表的「种类」列
+        # 同步左侧图像列表的「种类」提示（列已移除，改挂 tooltip）
         if self.last_selected_row >= 0:
             label_types = sorted(set(b['class_name'] for b in self.boxes))
             self.image_list_data[self.last_selected_row]['label_types'] = label_types
-            self.image_list.setItem(self.last_selected_row, 3, QTableWidgetItem(",".join(label_types)))
+            name_item = self.image_list.item(self.last_selected_row, 0)
+            if name_item is not None:
+                name_item.setToolTip(
+                    f"{name_item.text()}\n标注类别：{'、'.join(label_types) if label_types else '无'}")
         self.status_label.setText(f"已把第 {row + 1} 个框的类别改为：{new_name}")
         return True
 

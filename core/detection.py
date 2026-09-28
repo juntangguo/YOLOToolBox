@@ -13,9 +13,10 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QColor, QCursor
 from ultralytics import YOLO
 from .utils import (cv_img_to_qt, imread_unicode, imwrite_unicode,
-                    ZoomableImageLabel, LoadingOverlay)
+                    ZoomableImageLabel, LoadingOverlay, set_variant)
 from .settings import (get_section, set_section, save as flush_settings,
                        app_resource)
+from . import theme
 
 class VideoThread(QThread):
     change_pixmap_signal = pyqtSignal(np.ndarray, list)
@@ -337,6 +338,14 @@ class DetectionModule:
                 return saved_path                      # 上次的模型还在，直接用
         return app_resource("yolov8n.pt") or "yolov8n.pt"
 
+    @staticmethod
+    def _field_label(text):
+        """分组内的小字段名（比正文弱一档，避免和分组标题抢视线）"""
+        lab = QLabel(text)
+        lab.setStyleSheet(
+            f"color:{theme.TEXT_MUTE};font-size:{theme.FS_SMALL}px;background:transparent;")
+        return lab
+
     def init_ui(self, tab_detect):
         layout = tab_detect.layout()
         if not layout:
@@ -344,22 +353,25 @@ class DetectionModule:
 
         # --- 左侧控制面板 ---
         controls_layout = QVBoxLayout()
-        controls_layout.setSpacing(10)
+        controls_layout.setSpacing(8)
 
-        # 1. 识别模式设置
-        mode_group = QGroupBox("识别模式")
+        # 1. 「输入源」：识别模式 + 桌面识别才用得到的屏幕选择，合成一张卡片
+        #    （原来「识别模式」分组里只有一个下拉框，属于空壳分组，白占一层边框）
+        mode_group = QGroupBox("输入源")
         mode_layout = QVBoxLayout()
+        mode_layout.setSpacing(6)
         self.detect_mode_combo = QComboBox()
         self.detect_mode_combo.addItems(["📂 图片/视频识别", "📹 摄像头识别", "🖥️ 桌面识别"])
         # 连接信号到槽函数，用于控制输入源设置的可见性
         self.detect_mode_combo.currentIndexChanged.connect(self.on_detect_mode_changed)
-        mode_layout.addWidget(QLabel("识别模式:"))
+        mode_layout.addWidget(self._field_label("识别模式"))
         mode_layout.addWidget(self.detect_mode_combo)
-        mode_group.setLayout(mode_layout)
 
-        # 2. 输入源设置 (新增：解决无限放大问题)
-        self.screen_group = QGroupBox("输入源设置")
-        screen_layout = QVBoxLayout()
+        # 屏幕选择：用无边框 QWidget 包着，便于整块显隐，同时不与卡片边框重叠
+        self.screen_group = QWidget()
+        screen_layout = QVBoxLayout(self.screen_group)
+        screen_layout.setContentsMargins(0, 8, 0, 0)
+        screen_layout.setSpacing(6)
         self.monitor_combo = QComboBox()
         # 获取屏幕列表
         try:
@@ -376,20 +388,22 @@ class DetectionModule:
             self.monitor_combo.addItem("无法检测屏幕")
             print(f"Monitor detect error: {e}")
 
-        screen_layout.addWidget(QLabel("选择截取屏幕:"))
+        screen_layout.addWidget(self._field_label("截取屏幕"))
         screen_layout.addWidget(self.monitor_combo)
         self.screen_group.setLayout(screen_layout)
-        
+
         # 默认隐藏输入源设置，只有在选择桌面识别时才显示
         self.screen_group.hide()
+        mode_layout.addWidget(self.screen_group)
+        mode_group.setLayout(mode_layout)
 
-        # 3. 模型设置
+        # 2. 模型设置（分组标题已经说明是「推理模型」，不再重复一个「选择模型」标签）
         model_group = QGroupBox("推理模型")
         model_layout = QVBoxLayout()
+        model_layout.setSpacing(6)
         self.det_model_combo = QComboBox()
         self.det_model_combo.addItems(["yolov8n.pt", "yolov8s.pt", "自定义..."])
         self.det_model_combo.currentTextChanged.connect(self.select_detect_model)
-        model_layout.addWidget(QLabel("选择模型:"))
         model_layout.addWidget(self.det_model_combo)
         model_group.setLayout(model_layout)
 
@@ -412,8 +426,6 @@ class DetectionModule:
         # 跨类别 NMS：同一目标被多类同时识别时只保留 conf 最高的，避免重复框
         self.agnostic_nms_check = QCheckBox("跨类别去重 (NMS)")
         self.agnostic_nms_check.setChecked(True)
-        # 深色面板上复选框文字默认是黑色，与背景冲突，强制白色
-        self.agnostic_nms_check.setStyleSheet("color: #ffffff; background: transparent;")
         self.agnostic_nms_check.setToolTip(
             "关闭时只对同类框去重；开启后跨类也去重（推荐）\n"
             "适合 25 类虫情这种类别间视觉重叠严重的场景"
@@ -425,9 +437,10 @@ class DetectionModule:
         param_layout.addRow("", self.agnostic_nms_check)
         param_group.setLayout(param_layout)
 
-        # 5. 功能按钮
+        # 4. 功能按钮（主次分明：开始识别=主操作，停止=危险，其余=次要）
         btn_group = QGroupBox("功能控制")
         btn_layout = QVBoxLayout()
+        btn_layout.setSpacing(8)
         
         # 选择图片文件夹按钮（文件夹内批量浏览识别）
         self.btn_select_folder = QPushButton("📂 选择图片文件夹")
@@ -439,8 +452,10 @@ class DetectionModule:
         
         # 开始和停止按钮
         self.btn_start = QPushButton("▶ 开始识别")
+        set_variant(self.btn_start, "primary")
         self.btn_start.clicked.connect(self.start_detection)
         self.btn_stop = QPushButton("⏹ 停止识别")
+        set_variant(self.btn_stop, "danger")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_detection)
         
@@ -462,10 +477,13 @@ class DetectionModule:
         # 播放控制按钮行
         playback_controls = QHBoxLayout()
         self.btn_rewind = QPushButton("⏪ 后退")
+        set_variant(self.btn_rewind, "ghost")
         self.btn_rewind.clicked.connect(self.rewind_video)
         self.btn_play_pause = QPushButton("⏯ 暂停")
+        set_variant(self.btn_play_pause, "ghost")
         self.btn_play_pause.clicked.connect(self.toggle_video_pause)
         self.btn_forward = QPushButton("⏩ 快进")
+        set_variant(self.btn_forward, "ghost")
         self.btn_forward.clicked.connect(self.forward_video)
         
         playback_controls.addWidget(self.btn_rewind)
@@ -502,11 +520,13 @@ class DetectionModule:
         folder_layout = QVBoxLayout()
         nav_layout = QHBoxLayout()
         self.btn_prev_img = QPushButton("◀ 上一张")
+        set_variant(self.btn_prev_img, "ghost")
         self.btn_prev_img.setEnabled(False)
         self.btn_prev_img.clicked.connect(self.show_prev_image)
         self.folder_progress_label = QLabel("未加载")
         self.folder_progress_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.btn_next_img = QPushButton("下一张 ▶")
+        set_variant(self.btn_next_img, "ghost")
         self.btn_next_img.setEnabled(False)
         self.btn_next_img.clicked.connect(self.show_next_image)
         nav_layout.addWidget(self.btn_prev_img)
@@ -517,7 +537,7 @@ class DetectionModule:
         self.img_list = QListWidget()
         self.img_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.img_list.itemClicked.connect(self.on_folder_image_clicked)
-        self.img_list.setMinimumHeight(90)
+        self.img_list.setMinimumHeight(64)
         folder_layout.addWidget(self.img_list)
         folder_group.setLayout(folder_layout)
 
@@ -533,8 +553,8 @@ class DetectionModule:
         data_layout.addWidget(self.result_table)
         data_group.setLayout(data_layout)
 
+        # screen_group 已经并进「输入源」卡片，不再单独占一层
         controls_layout.addWidget(mode_group)
-        controls_layout.addWidget(self.screen_group)
         controls_layout.addWidget(model_group)
         controls_layout.addWidget(param_group)
         controls_layout.addWidget(btn_group)
@@ -846,7 +866,7 @@ class DetectionModule:
             conf_val = f"{det['conf']:.2%}"
             item_conf = QTableWidgetItem(conf_val)
             item_conf.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_conf.setForeground(QColor("#4caf50") if det['conf'] > 0.7 else QColor("#ff9800"))
+            item_conf.setForeground(QColor(theme.OK if det['conf'] > 0.7 else theme.WARN))
             self.result_table.setItem(i, 1, item_conf)
 
             box = det['box']

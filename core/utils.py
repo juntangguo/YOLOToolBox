@@ -103,6 +103,26 @@ def imwrite_unicode(path, img, ext=None):
 
 from PyQt6.QtWidgets import QWidget, QLabel
 
+from . import theme
+
+
+def set_variant(widget, variant):
+    """给控件打上样式表变体（primary / danger / ghost），用于区分操作主次。
+
+    Qt 的样式表属性选择器 ``QPushButton[variant="primary"]`` 只在**控件重新
+    polish 之后**才认这个属性，所以光 setProperty 不够，必须 unpolish/polish
+    一次；属性要在控件显示前设置更稳妥。
+    """
+    if widget is None:
+        return widget
+    widget.setProperty("variant", variant)
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+    widget.update()
+    return widget
+
 
 def ensure_ultralytics_assets():
     """确保 ultralytics 绘图所需的字体就位，使程序完全离线可用。
@@ -555,9 +575,10 @@ class ZoomableImageLabel(QLabel):
     def _on_paint(self, event):
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor(0, 0, 0))
+            # 画布底色统一取自 theme.CANVAS（深色视口，框线/十字线在它上面才够清楚）
+            painter.fillRect(self.rect(), QColor(theme.CANVAS))
             if self.qt_pixmap is None:
-                painter.setPen(QColor("#888"))
+                painter.setPen(QColor('#9aa6b6'))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text() or "等待输入...")
                 return
 

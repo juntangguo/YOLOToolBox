@@ -7,12 +7,13 @@ from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVB
                              QHeaderView, QAbstractItemView, QLabel, QMessageBox, QWidget,
                              QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog)
 from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
-from PyQt6.QtGui import QColor, QImage, QPixmap, QCursor, QPainter, QPen
+from PyQt6.QtGui import (QColor, QImage, QPixmap, QCursor, QPainter, QPen,
+                         QPainterPath)
 from .utils import (cv_img_to_qt, imread_unicode, set_variant,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
-from .dataset import read_txt_objects
+from .dataset import read_txt_objects, class_color
 
 
 # 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
@@ -22,6 +23,12 @@ STATUS_BROWSE = ("模式: 浏览 (W 绘制, 1~9 选候选类别, R 沿用选中�
 # 左栏宽度：图像框改成按图片比例锁尺寸后，框的宽度由高度决定，
 # 窗口再宽也不会让图变大 —— 多出来的宽度给左栏，候选类别/图像列表更好读。
 LEFT_COL_W = 430
+
+# 类别名标签的画法（都是「类别本色」，区别只在怎么保证看得清）：
+#   'plain' 纯文字，无描边（默认）—— 最干净；浅色照片/亮色类别上对比度会弱一些
+#   'halo'  纯文字 + 类别色压暗的描边 —— 更清楚，但字看起来偏重
+#   'pill'  半透明浅色圆角底 + 类别色文字 —— 最清楚，但文字后面有一层底
+LABEL_STYLE = 'plain'
 
 
 def _chip_qss(kind, active):
@@ -1179,6 +1186,46 @@ class AnnotationModule:
                 hx, hy = self.img_to_screen(ix, iy)
                 painter.drawRect(int(hx - h), int(hy - h), hs, hs)
 
+    def _draw_label(self, painter, x, baseline, text, col, fm):
+        """画类别名（x = 左端，baseline = 基线）。
+
+        三种画法见 ``LABEL_STYLE``：默认 'halo' —— **没有底色**，靠一圈深色描边
+        把类别色的字从背景里"抠"出来，所以浅色照片、亮色类别上同样清楚。
+        """
+        if not text:
+            return
+        style = LABEL_STYLE
+        if style == 'pill':
+            tw = fm.horizontalAdvance(text)
+            bg = QColor(theme.SURFACE)
+            bg.setAlpha(205)
+            rect = QRectF(x - 3, baseline - fm.ascent() - 2,
+                          tw + 8, fm.height() + 2)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 3, 3)
+            painter.setPen(col)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawText(x, baseline, text)
+            return
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addText(QPointF(x, baseline), painter.font(), text)
+        if style == 'plain':
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+        else:      # 'halo'
+            # 描边用「类别色压暗」而不是纯黑：既撑起对比度，又保住颜色辨识
+            #（纯黑描边在 1:1 下会把字芯的类别色吃掉，看着就是黑字）
+            halo = col.darker(260)
+            halo.setAlpha(235)
+            painter.setPen(QPen(halo, 2.2))
+            painter.setBrush(col)
+        painter.drawPath(path)          # 一次调用同时描边 + 填充
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
     def on_paint_event(self, event):
         """核心渲染函数：替代原来的 redraw_image"""
         painter = QPainter(self.annotate_image_label)
@@ -1205,12 +1252,16 @@ class AnnotationModule:
         painter.drawPixmap(self.offset, self._scaled_pixmap())
 
         # 3. 绘制已有的框
+        #    · 颜色按类别区分（与「数据集管理」页共用 class_color，同一类在两页同色）
+        #    · 框线细（普通 1px，选中 2px）
+        #    · 标签是**纯文字**，不画底色
         painter.setBrush(Qt.BrushStyle.NoBrush)
         
         font = painter.font()
         font.setPointSize(10)
         font.setBold(True)
         painter.setFont(font)
+        fm = painter.fontMetrics()
 
         for i, box in enumerate(self.boxes):
             # 转换坐标
@@ -1218,35 +1269,30 @@ class AnnotationModule:
             x2, y2 = self.img_to_screen(box['x2'], box['y2'])
             w, h = x2 - x1, y2 - y1
 
+            col = QColor(class_color(box.get('class_name', '')))
             is_selected = (i == self.selected_box_index)
             # 每个框都重置为无填充，防止手柄等绘制状态污染后面的框
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            if is_selected:
-                painter.setPen(QPen(QColor(0, 229, 255), 3))  # 选中框：青色加粗
-            else:
-                painter.setPen(QPen(QColor(0, 255, 0), 2))    # 普通框：绿色
+            # 选中框仅加粗一档，颜色仍保持类别色（选中另由八个手柄标示）
+            painter.setPen(QPen(col, 2 if is_selected else 1))
             painter.drawRect(x1, y1, w, h)
 
-            # 绘制标签背景
-            label_text = box['class_name']
-            fm = painter.fontMetrics()
-            tw = fm.horizontalAdvance(label_text)
-            th = fm.height()
-            label_bg = QColor(0, 229, 255) if is_selected else QColor(0, 255, 0)
-            painter.fillRect(x1, y1 - th, tw + 4, th, label_bg)
-
-            painter.save()
-            painter.setPen(Qt.GlobalColor.black)
-            painter.drawText(x1 + 2, y1 - 2, label_text)
-            painter.restore()
+            # 类别名：颜色与框一致；'halo' 模式下加一圈深色描边（仍然是纯文字，没有底色），
+            # 这样在浅色照片、亮色类别上也能看清
+            label_text = box.get('class_name', '')
+            baseline = y1 - 3
+            if baseline - fm.ascent() < 0:
+                baseline = y1 + fm.ascent() + 2
+            self._draw_label(painter, int(x1), int(baseline), label_text, col, fm)
 
         # 选中框的手柄统一在最后绘制（避免污染其它框的填充状态）
         if 0 <= self.selected_box_index < len(self.boxes):
             self.draw_handles(painter, self.boxes[self.selected_box_index])
 
-        # 4. 绘制当前正在画的框
+        # 4. 绘制当前正在画的框（用当前目标类别的颜色，拖的时候就预览出最终配色）
         if self.current_box:
-            pen_curr = QPen(QColor(0, 0, 255), 2)
+            cur_col = QColor(class_color(self.class_combo.currentText().strip()))
+            pen_curr = QPen(cur_col, 2)
             # 虚线效果
             pen_curr.setStyle(Qt.PenStyle.DashLine) 
             painter.setPen(pen_curr)

@@ -3,10 +3,13 @@ import shutil
 import cv2
 import numpy as np
 from pathlib import Path
-from PyQt6.QtCore import QObject, pyqtSignal, QMutex, Qt, QPoint, QTimer, QRectF
+from PyQt6.QtCore import (QObject, pyqtSignal, QMutex, Qt, QPoint, QTimer, QRectF,
+                         QSize)
 from PyQt6.QtGui import (QImage, QPixmap, QPainter, QColor, QPen, QFont,
                          QPainterPath)
-from PyQt6.QtWidgets import QWidget, QLabel
+from PyQt6.QtWidgets import QWidget, QLabel, QGridLayout, QLayout
+
+from . import theme
 
 # 用于捕获 print 输出并发送信号
 class StreamRedirector(QObject):
@@ -101,10 +104,6 @@ def imwrite_unicode(path, img, ext=None):
         return False
 
 
-from PyQt6.QtWidgets import QWidget, QLabel
-
-from . import theme
-
 
 def set_variant(widget, variant):
     """给控件打上样式表变体（primary / danger / ghost），用于区分操作主次。
@@ -122,6 +121,89 @@ def set_variant(widget, variant):
         st.polish(widget)
     widget.update()
     return widget
+
+
+# 图像显示区的默认宽高比（测报灯原生图 5472x3648）
+DEFAULT_IMAGE_RATIO = 5472 / 3648
+
+
+class AspectRatioFrame(QWidget):
+    """把一个子控件锁成固定宽高比并居中，用于图像显示区。
+
+    **为什么需要**：图像框原来是「填满可用区域」，而图片会按自身比例缩放，
+    两者比例不一致时就会在框内留出画布底色的空条（深色主题下看起来就是黑边）。
+    这里把**框本身**做成「容器内能放下的最大同比例矩形」，图片正好铺满，
+    多出来的宽度就不会变成空条（可以让给别的控件）。
+
+    子控件的尺寸由本控件在每次 resize 时算好并 setFixedSize 钉住；子控件自己的
+    resizeEvent 照常触发（图像自适应逻辑靠它生效）。
+    """
+
+    def __init__(self, child, ratio=DEFAULT_IMAGE_RATIO, parent=None):
+        super().__init__(parent)
+        self._child = child
+        self._ratio = self._clean_ratio(ratio)
+        self._auto_size = True
+        lay = QGridLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        # 不让子控件的固定尺寸反过来约束本控件/窗口的最小尺寸
+        lay.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        lay.addWidget(child, 0, 0, Qt.AlignmentFlag.AlignCenter)
+
+    @staticmethod
+    def _clean_ratio(r):
+        try:
+            r = float(r)
+        except (TypeError, ValueError):
+            return DEFAULT_IMAGE_RATIO
+        # 防呆：比例离谱（0 / 负数 / 极端长条）时回落默认值
+        return r if 0.05 <= r <= 20.0 else DEFAULT_IMAGE_RATIO
+
+    def minimumSizeHint(self):
+        return QSize(120, 80)
+
+    def ratio(self):
+        return self._ratio
+
+    def set_auto_size(self, enable):
+        """默认 True：每次 resize 都把子控件锁成比例尺寸（框即图像区）。
+
+        False：不再接管子控件尺寸 —— 给「要自己钉精确几何」的场景用
+        （离屏测试、生成对比图）。关掉后子控件仍被居中放置。
+        """
+        self._auto_size = bool(enable)
+        if self._auto_size:
+            self._apply()
+
+    def set_ratio(self, ratio):
+        """换图片时更新比例（传图片的宽/高）"""
+        r = self._clean_ratio(ratio)
+        if abs(r - self._ratio) > 1e-6:
+            self._ratio = r
+            self._apply()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply()
+
+    def _apply(self):
+        if not self._auto_size:
+            return
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        tw = min(w, int(round(h * self._ratio)))
+        th = int(round(tw / self._ratio))
+        if th > h:                      # 四舍五入后可能超出，回退一步
+            th, tw = h, int(round(h * self._ratio))
+        tw, th = max(1, tw), max(1, th)
+        if self._child.width() != tw or self._child.height() != th:
+            self._child.setFixedSize(tw, th)
 
 
 def ensure_ultralytics_assets():
@@ -322,10 +404,13 @@ class ZoomableImageLabel(QLabel):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setMinimumSize(320, 240)
+        # 画布：深色视口（图像是焦点，叠加的框线/文字对比度最好），配色取自主题
         self.setStyleSheet(
-            "background-color: #000; border: 2px solid #333; "
-            "border-radius: 5px; color: #888;"
+            f"background-color: {theme.CANVAS};"
+            f" border: 1px solid {theme.CANVAS_BORDER};"
+            f" border-radius: {theme.R_CTRL}px; color: #9aa6b6;"
         )
+        self._size_cb = None           # 图片尺寸变化回调（见 set_size_callback）
 
         # 图像数据
         self.qt_pixmap = None          # 原始 QPixmap（用于最终绘制）
@@ -370,6 +455,14 @@ class ZoomableImageLabel(QLabel):
         self.resizeEvent = self._on_resize
 
     # ---------- 公共接口 ----------
+    def set_size_callback(self, fn):
+        """图片尺寸变化时回调 ``fn(img_width, img_height)``。
+
+        图像显示区外面通常套一层 :class:`AspectRatioFrame`，靠这个回调在换图时
+        把框的宽高比同步成新图片的比例（否则宽高比不一致就会在两侧留空条）。
+        """
+        self._size_cb = fn
+
     def set_image(self, cv_img, detections=None, reset_view=True):
         """
         设置图像和检测结果（图像坐标系）。
@@ -394,6 +487,12 @@ class ZoomableImageLabel(QLabel):
         self.qt_pixmap = QPixmap.fromImage(qimg)
         self.img_width = w
         self.img_height = h
+        # 通知外部（AspectRatioFrame 靠它把显示框锁成图片的宽高比）
+        if callable(getattr(self, '_size_cb', None)):
+            try:
+                self._size_cb(w, h)
+            except Exception:
+                pass
         self.detections = list(detections) if detections else []
         # 清空 fallback 文字，避免覆盖图像
         self.setText("")

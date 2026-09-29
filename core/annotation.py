@@ -8,7 +8,8 @@ from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVB
                              QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog)
 from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
 from PyQt6.QtGui import QColor, QImage, QPixmap, QCursor, QPainter, QPen
-from .utils import cv_img_to_qt, imread_unicode, set_variant
+from .utils import (cv_img_to_qt, imread_unicode, set_variant,
+                    AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
 from .dataset import read_txt_objects
@@ -17,6 +18,10 @@ from .dataset import read_txt_objects
 # 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
 STATUS_BROWSE = ("模式: 浏览 (W 绘制, 1~9 选候选类别, R 沿用选中框类别, A/D 翻页, "
                  "双击框改类别, 点击框可移动/缩放手柄缩放, 右键拖拽, 滚轮缩放)")
+
+# 左栏宽度：图像框改成按图片比例锁尺寸后，框的宽度由高度决定，
+# 窗口再宽也不会让图变大 —— 多出来的宽度给左栏，候选类别/图像列表更好读。
+LEFT_COL_W = 430
 
 
 def _chip_qss(kind, active):
@@ -296,7 +301,7 @@ class AnnotationModule:
             left_widget = QWidget()
             left_widget.setObjectName("annotate_left_widget")
             left_widget.setLayout(controls_layout)
-            left_widget.setFixedWidth(350)
+            left_widget.setFixedWidth(LEFT_COL_W)
             layout.addWidget(left_widget)
         else:
              # 如果重复初始化，清空旧布局重建
@@ -317,6 +322,7 @@ class AnnotationModule:
 
             # 图像显示 Label（画布保持深色视口：框线/十字线在它上面才够清楚）
             self.annotate_image_label = QLabel("请加载数据集\n(滚轮缩放，右键拖拽)")
+            self.annotate_image_label.setObjectName("annotate_image_label")
             self.annotate_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.annotate_image_label.setStyleSheet(
                 f"background-color: {theme.CANVAS};"
@@ -343,11 +349,17 @@ class AnnotationModule:
 
             # 设置图像标签的尺寸策略
             self.annotate_image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            annotate_layout.addWidget(self.annotate_image_label)
+            # 用「比例框」包一层：框本身锁成图片的宽高比，图片正好铺满，
+            # 不会再在两侧留出画布底色的空条（以前看起来就是黑边）。
+            # 比例在载入图片时按 img_width/img_height 更新，默认 5472:3648。
+            self.image_frame = AspectRatioFrame(self.annotate_image_label,
+                                                ratio=DEFAULT_IMAGE_RATIO)
+            annotate_layout.addWidget(self.image_frame, 1)
 
             # 状态栏（浅色药丸：主色字 + 极淡底，不抢图像区的注意力）
             status_layout = QHBoxLayout()
             self.status_label = QLabel("就绪")
+            self.status_label.setObjectName("annotate_status_label")
             self.status_label.setStyleSheet(
                 f"color:{theme.ACCENT};font-weight:600;border:1px solid {theme.BORDER};"
                 f"border-radius:{theme.R_CTRL}px;padding:3px 10px;"
@@ -376,13 +388,17 @@ class AnnotationModule:
                 if isinstance(item.widget(), QWidget) and item.widget().objectName() == "annotate_widget":
                     annotate_widget = item.widget()
                     inner_annotate_layout = annotate_widget.layout()
-                    for j in range(inner_annotate_layout.count()):
-                        inner_item = inner_annotate_layout.itemAt(j)
-                        if inner_item.widget() and isinstance(inner_item.widget(), QLabel):
-                            if not getattr(self, 'annotate_image_label', None):
-                                self.annotate_image_label = inner_item.widget()
-                            elif not getattr(self, 'status_label', None):
-                                self.status_label = inner_item.widget()
+                    # 图像 label 现在包在 AspectRatioFrame 里，不再是 annotate_widget 的
+                    # 直接子项 —— 按 objectName 递归找，比遍历直接子项可靠。
+                    img = annotate_widget.findChild(QLabel, "annotate_image_label")
+                    if img is not None:
+                        self.annotate_image_label = img
+                    frame = annotate_widget.findChild(AspectRatioFrame)
+                    if frame is not None:
+                        self.image_frame = frame
+                    st = annotate_widget.findChild(QLabel, "annotate_status_label")
+                    if st is not None:
+                        self.status_label = st
                     break
             
             # 重新应用事件绑定
@@ -996,6 +1012,9 @@ class AnnotationModule:
             
         self.qt_pixmap = cv_img_to_qt(self.current_cv_img)
         self.img_height, self.img_width = self.current_cv_img.shape[:2]
+        # 让显示框跟着这张图的宽高比走（否则框比图宽就会在两侧留出空条）
+        if getattr(self, 'image_frame', None) is not None and self.img_height > 0:
+            self.image_frame.set_ratio(self.img_width / self.img_height)
         
         self.boxes = []
         self.current_box = None
@@ -1167,8 +1186,8 @@ class AnnotationModule:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)  # 框线保持锐利
         
-        # 1. 绘制背景
-        painter.fillRect(self.annotate_image_label.rect(), QColor("#2b2b2b"))
+        # 1. 绘制背景（画布底色统一取自 theme.CANVAS，别再写死深色）
+        painter.fillRect(self.annotate_image_label.rect(), QColor(theme.CANVAS))
         
         if self.qt_pixmap is None:
             painter.setPen(Qt.GlobalColor.white)

@@ -33,7 +33,8 @@ from PyQt6.QtWidgets import (
     QSplitter, QPlainTextEdit,
 )
 
-from .utils import ZoomableImageLabel, set_variant
+from .utils import (ZoomableImageLabel, set_variant,
+                    AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 
 # ---------------------------------------------------------------------------
@@ -654,7 +655,12 @@ class DatasetModule:
 
         self.preview_label = DatasetPreviewLabel()
         self.preview_label.setText("点击表格行 → 显示图片与标注框\n滚轮缩放 / 右键拖拽")
-        rl.addWidget(self.preview_label, 1)
+        # 套比例框：显示框锁成图片宽高比，图片铺满、两侧不留空条
+        self.preview_frame = AspectRatioFrame(self.preview_label,
+                                              ratio=DEFAULT_IMAGE_RATIO)
+        self.preview_label.set_size_callback(
+            lambda iw, ih: self.preview_frame.set_ratio(iw / max(1, ih)))
+        rl.addWidget(self.preview_frame, 1)
         splitter.addWidget(right_pane)
         splitter.setSizes([720, 560])
         top_row.addWidget(left_pane)

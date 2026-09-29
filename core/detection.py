@@ -13,7 +13,8 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QColor, QCursor
 from ultralytics import YOLO
 from .utils import (cv_img_to_qt, imread_unicode, imwrite_unicode,
-                    ZoomableImageLabel, LoadingOverlay, set_variant)
+                    ZoomableImageLabel, LoadingOverlay, set_variant,
+                    AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from .settings import (get_section, set_section, save as flush_settings,
                        app_resource)
 from . import theme
@@ -570,17 +571,26 @@ class DetectionModule:
         # --- 右侧显示区域（图片 + 识别等待遮罩层叠加） ---
         # 关键：所有控件构造时显式传 parent，不依赖 addWidget 的隐式 reparent
         #（PyQt6 下布局未安装完成的时序会让 addWidget 不挂父链，导致整块不可见）
-        self._display_container = QWidget(tab_detect)
-        _disp_grid = QGridLayout(self._display_container)
+        # 图片与遮罩先叠在一层上，整层再套「比例框」—— 显示框会锁成图片的宽高比，
+        # 图片正好铺满，不会在两侧留出画布底色的空条。
+        self._display_stack = QWidget(tab_detect)
+        _disp_grid = QGridLayout(self._display_stack)
         _disp_grid.setContentsMargins(0, 0, 0, 0)
-        self.image_label = ZoomableImageLabel(self._display_container)
+        self.image_label = ZoomableImageLabel(self._display_stack)
         self.image_label.setText("等待输入...\n(若桌面识别无限放大，请在左上角切换屏幕)")
         _disp_grid.addWidget(self.image_label, 0, 0)
         # 等待动画遮罩：与图片同格重叠，默认隐藏
-        self.loading_overlay = LoadingOverlay(self._display_container)
+        self.loading_overlay = LoadingOverlay(self._display_stack)
         _disp_grid.addWidget(self.loading_overlay, 0, 0)
         self.loading_overlay.hide()
-        layout.addWidget(self._display_container, 1)
+
+        self.image_frame = AspectRatioFrame(self._display_stack,
+                                            ratio=DEFAULT_IMAGE_RATIO,
+                                            parent=tab_detect)
+        self._display_container = self.image_frame   # 兼容既有名字
+        self.image_label.set_size_callback(
+            lambda iw, ih: self.image_frame.set_ratio(iw / max(1, ih)))
+        layout.addWidget(self.image_frame, 1)
 
         # 支持左右方向键切换文件夹图片（与标注页习惯一致；仅文件夹模式生效）
         self.image_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

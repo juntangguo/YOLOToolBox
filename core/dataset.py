@@ -23,14 +23,14 @@ from collections import OrderedDict, defaultdict
 import cv2
 import xml.etree.ElementTree as ET
 
-from PyQt6.QtCore import Qt, QTimer, QRectF, QSize
+from PyQt6.QtCore import Qt, QTimer, QRectF, QSize, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QComboBox, QSpinBox, QPushButton,
     QGroupBox, QVBoxLayout, QHBoxLayout, QLineEdit, QCheckBox, QCompleter,
     QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QFileDialog, QMessageBox, QScrollArea,
-    QSplitter, QPlainTextEdit,
+    QSplitter, QPlainTextEdit, QDialog,
 )
 
 from .utils import (ZoomableImageLabel, set_variant,
@@ -273,17 +273,28 @@ def scan_folder(root, class_names=None, progress_cb=None):
 # ---------------------------------------------------------------------------
 class ClassBarChart(QWidget):
     """横向条形图：每行 = 类别名 + 实例数色条 + 计数。
-    高度随类别数自动扩展（由 set_data 设置），放入 QScrollArea 后可用滚轮看全部。"""
+
+    - 高度随类别数自动扩展（由 set_data 设置），**不套滚动条**，全部类别一次列完。
+    - **色条按框数分级**（不是按类别名取色了）：≥1000 绿、500~1000 黄、<500 红。
+    - **点击整栏**发 ``clicked``（无参），由外部弹一张完整的「所有类别数量」表。
+    """
 
     ROW_H = 20        # 每行像素高
     PAD_TOP = 8
     PAD_BOT = 10
+
+    # 框数分级阈值（按实例框数，不是图数）
+    THRESH_GREEN = 1000
+    THRESH_YELLOW = 500
+
+    clicked = pyqtSignal()               # 点击整栏 -> 外部弹完整表
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._data = []
         self.setMinimumHeight(60)
         self.setMinimumWidth(120)      # 没有它，放进 widgetResizable 的 QScrollArea 时宽度会塌成 0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def sizeHint(self):
         return QSize(240, max(60, self.height()))
@@ -297,6 +308,20 @@ class ClassBarChart(QWidget):
         else:
             self.setFixedHeight(60)
         self.update()
+
+    @staticmethod
+    def _bar_color(objs):
+        """按框数分级取色：≥1000 绿 / 500~1000 黄 / <500 红"""
+        if objs >= ClassBarChart.THRESH_GREEN:
+            return QColor(theme.OK)
+        if objs >= ClassBarChart.THRESH_YELLOW:
+            return QColor(theme.WARN)
+        return QColor(theme.DANGER)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -325,11 +350,10 @@ class ClassBarChart(QWidget):
                 elided = fm.elidedText(str(name), Qt.TextElideMode.ElideRight, name_w - 4)
                 p.drawText(QRectF(10, y, name_w - 4, row_h),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
-                # 色条
+                # 色条（按框数分级：绿/黄/红）
                 bw = max(4, int(bar_w_max * objs / max_objs))
-                col = QColor(chart_color(str(name)))
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(col)
+                p.setBrush(self._bar_color(objs))
                 p.drawRoundedRect(QRectF(bar_x0, y + row_h * 0.22, bw, row_h * 0.56), 3, 3)
                 # 计数
                 p.setPen(QColor(theme.TEXT_SUB))
@@ -581,23 +605,17 @@ class DatasetModule:
         cl = QVBoxLayout(center_left)
         cl.setContentsMargins(0, 0, 0, 0)
 
-        # 类别分布：图表高度随类别数扩展，套 QScrollArea 支持滚轮浏览全部
-        g_chart = QGroupBox("类别实例分布（滚轮浏览全部）")
-        g_chart.setFixedHeight(210)
+        # 类别分布：高度随类别数自动撑开，一次列完所有类别，**不套滚动条**；
+        # 点击整个这一栏 -> 弹一张完整的「所有类别数量」表
+        g_chart = QGroupBox("类别实例分布（点击查看完整表）")
         cv_ = QVBoxLayout(g_chart)
         cv_.setContentsMargins(6, 4, 6, 6)
-        self.chart_scroll = QScrollArea()
-        # widgetResizable=True 让图宽跟随视口；高度由 ClassBarChart.setFixedHeight 固定，
-        # 因此高度方向仍会正确出现滚动条（原来设 False，控件宽度塌成 0，图根本没画出来）
-        self.chart_scroll.setWidgetResizable(True)
-        self.chart_scroll.setStyleSheet(
-            f"QScrollArea{{background:transparent;border:1px solid {theme.BORDER};"
-            f"border-radius:{theme.R_CTRL}px;}}")
-        self.chart_scroll.viewport().setStyleSheet(f"background:{theme.SURFACE};")
         self.chart = ClassBarChart()
-        self.chart_scroll.setWidget(self.chart)
-        cv_.addWidget(self.chart_scroll)
-        cl.addWidget(g_chart)
+        self.chart.setMinimumHeight(60)
+        # 点击整栏弹完整表（去掉行级点击/悬停，之前的 _on_class_clicked 已删）
+        self.chart.clicked.connect(self._show_class_table)
+        cv_.addWidget(self.chart)
+        cl.addWidget(g_chart, 0)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["文件名", "标注", "实例", "类别", "尺寸"])
@@ -939,6 +957,63 @@ class DatasetModule:
     def _refresh_chart(self):
         top = sorted(self.class_stats, key=lambda x: x[1], reverse=True)
         self.chart.set_data(top)
+
+    def _show_class_table(self):
+        """点击「类别实例分布」栏：弹一张完整的「所有类别数量」表。
+
+        每行 = 序号 / 类别名 / 实例框数 / 出现图片数，按框数降序；
+        框数列按分级（绿/黄/红）上色，和柱状条一致。可直接滚轮浏览、选中复制。
+        """
+        if not self.class_stats:
+            QMessageBox.information(self.parent, "类别实例分布", "还没有数据，先选择数据集扫描。")
+            return
+        data = sorted(self.class_stats, key=lambda x: x[1], reverse=True)
+
+        dlg = QDialog(self.parent)
+        dlg.setWindowTitle("类别实例分布（全部）")
+        dlg.resize(460, 560)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(12, 12, 12, 12)
+        title = QLabel(f"共 {len(data)} 个类别")
+        title.setStyleSheet(f"color:{theme.TEXT};font-weight:600;font-size:{theme.FS}px;")
+        lay.addWidget(title)
+
+        tbl = QTableWidget(len(data), 4)
+        tbl.setHorizontalHeaderLabels(["#", "类别", "框数", "图数"])
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        tbl.verticalHeader().setVisible(False)
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+
+        for r, (name, objs, imgs) in enumerate(data):
+            no = QTableWidgetItem(str(r + 1))
+            no.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            nm = QTableWidgetItem(str(name))
+            ob = QTableWidgetItem(str(objs))
+            ob.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            ob.setForeground(ClassBarChart._bar_color(objs))   # 与柱状条同色
+            im = QTableWidgetItem(str(imgs))
+            im.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            tbl.setItem(r, 0, no)
+            tbl.setItem(r, 1, nm)
+            tbl.setItem(r, 2, ob)
+            tbl.setItem(r, 3, im)
+        lay.addWidget(tbl, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        ok = QPushButton("关闭")
+        set_variant(ok, "primary")
+        ok.clicked.connect(dlg.accept)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+        dlg.exec()
 
     def _refresh_summary(self):
         if not self.stats:

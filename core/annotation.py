@@ -181,7 +181,10 @@ class AnnotationModule:
         self.image_list = QTableWidget()
         self.image_list.setColumnCount(3)
         self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量"])
-        self.image_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        # 文件名列占满剩余宽度（显示全名），「已标注 / 数量」两列缩到内容宽度
+        self.image_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.image_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.image_list.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.image_list.verticalHeader().setVisible(False)
         self.image_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.image_list.cellClicked.connect(self.on_image_list_clicked) # 修改事件绑定
@@ -476,12 +479,16 @@ class AnnotationModule:
         # 必须先取值：load_dataset() 会把 current_image_path 归零并回写配置
         last = get_section("annotation").get("last_image")
         try:
-            self.load_dataset()
+            self.load_dataset(select_first=False)
         except Exception as e:
             print(f"[settings] 恢复数据集失败: {e}")
             return
 
         if not last:
+            # 没有上次编辑记录时，也自动显示第一张（否则导入后图片区空白）
+            if self.image_list_data:
+                self.image_list.selectRow(0)
+                self.load_image_data(0)
             return
         for i, data in enumerate(self.image_list_data):
             if data['path'] == last:
@@ -815,7 +822,7 @@ class AnnotationModule:
             counter[nm] = counter.get(nm, 0) + 1
         return count, names, counter
 
-    def load_dataset(self):
+    def load_dataset(self, select_first=True):
         dataset_dir = self.dataset_dir_edit.text()
         if not dataset_dir: return
 
@@ -883,6 +890,12 @@ class AnnotationModule:
         self.annotate_image_label.setFocus()
         self._update_dataset_status()
         self.save_settings()  # 记住当前数据集
+
+        # 载入数据集后自动显示第一张图，避免「导入后图片区空白、必须手动点列表」。
+        # select_first=False 的场景（启动恢复 _restore_dataset）由调用方自行定位到 last_image。
+        if select_first and self.image_list_data:
+            self.image_list.selectRow(0)
+            self.load_image_data(0)
 
     def _update_dataset_status(self):
         """状态栏显示当前格式下的扫描结果（一张都没找到时给出明确提示，避免误以为数据丢了）"""

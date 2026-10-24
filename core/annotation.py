@@ -178,6 +178,15 @@ class AnnotationModule:
         # 2. 图像列表
         img_list_group = QGroupBox("图像列表")
         img_list_layout = QVBoxLayout()
+        # 「当前第几张 / 共多少张」，放在表头上方右对齐（只占一行约 16px）
+        self.img_count_label = QLabel("0 / 0")
+        self.img_count_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.img_count_label.setToolTip("当前第几张 / 数据集共多少张")
+        self.img_count_label.setTextFormat(Qt.TextFormat.RichText)
+        self.img_count_label.setStyleSheet(
+            f"font-size:{theme.FS_SMALL}px;background:transparent;")
+        img_list_layout.addWidget(self.img_count_label)
         self.image_list = QTableWidget()
         self.image_list.setColumnCount(3)
         self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量"])
@@ -911,21 +920,54 @@ class AnnotationModule:
                 f"{fmt_name} 模式：共 {total} 张图，{found} 张有标注"
             )
 
+    def _update_img_count(self):
+        """刷新「当前第几张 / 共多少张」，例如 12 / 2928（当前张数用主色突出）"""
+        if not hasattr(self, 'img_count_label'):
+            return
+        total = len(self.image_list_data)
+        row = getattr(self, 'last_selected_row', -1)
+        cur = row + 1 if 0 <= row < total else 0
+        if total:
+            self.img_count_label.setText(
+                f'<span style="color:{theme.ACCENT};font-weight:600">{cur}</span>'
+                f'<span style="color:{theme.TEXT_SUB}"> / {total}</span>')
+        else:
+            self.img_count_label.setText(
+                f'<span style="color:{theme.TEXT_MUTE}">0 / 0</span>')
+
     def update_image_list_ui(self):
-        self.image_list.setRowCount(len(self.image_list_data))
-        for i, data in enumerate(self.image_list_data):
-            name_item = QTableWidgetItem(data['name'])
-            # 「种类」不再单占一列（列太窄会挤成看不清的竖排），改挂到行提示里
-            types = "、".join(data['label_types']) if data['label_types'] else "无"
-            name_item.setToolTip(f"{data['name']}\n标注类别：{types}")
-            self.image_list.setItem(i, 0, name_item)
-            item_status = QTableWidgetItem("是" if data['has_annotation'] else "否")
-            item_status.setForeground(QColor(theme.OK if data['has_annotation'] else theme.TEXT_MUTE))
-            item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.image_list.setItem(i, 1, item_status)
-            count_item = QTableWidgetItem(str(data['annot_count']))
-            count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.image_list.setItem(i, 2, count_item)
+        """填充图像列表。
+
+        性能关键：列 1/2 是 ResizeToContents，每 setItem 一个都会让表头对**全部行**
+        重算列宽（O(n²)，2928 张实测 76s）。所以填充期间先切到 Interactive 并暂停刷新，
+        填完用 resizeColumnsToContents() 一次性算宽，再恢复模式。
+        """
+        tbl = self.image_list
+        tbl.setUpdatesEnabled(False)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        try:
+            tbl.setRowCount(len(self.image_list_data))
+            for i, data in enumerate(self.image_list_data):
+                name_item = QTableWidgetItem(data['name'])
+                # 「种类」不再单占一列（列太窄会挤成看不清的竖排），改挂到行提示里
+                types = "、".join(data['label_types']) if data['label_types'] else "无"
+                name_item.setToolTip(f"{data['name']}\n标注类别：{types}")
+                tbl.setItem(i, 0, name_item)
+                item_status = QTableWidgetItem("是" if data['has_annotation'] else "否")
+                item_status.setForeground(
+                    QColor(theme.OK if data['has_annotation'] else theme.TEXT_MUTE))
+                item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                tbl.setItem(i, 1, item_status)
+                count_item = QTableWidgetItem(str(data['annot_count']))
+                count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                tbl.setItem(i, 2, count_item)
+            tbl.resizeColumnsToContents()
+        finally:
+            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.setUpdatesEnabled(True)
+        self._update_img_count()
 
     # ================= 优化2：切换图片与未保存检测 =================
 
@@ -1063,6 +1105,7 @@ class AnnotationModule:
 
         # 初始视图复位
         self.reset_view_fit()
+        self._update_img_count()   # 右上角「当前第几张 / 共多少张」
         self.save_settings()  # 记住当前编辑的图片
 
     # ================= 优化3：视图变换与渲染 (QPainter) =================
@@ -1102,7 +1145,19 @@ class AnnotationModule:
     def on_label_resize(self, event):
         """图像框尺寸变化 -> 自适应状态下跟随重新适配"""
         QLabel.resizeEvent(self.annotate_image_label, event)
-        self.refit_view_if_auto()
+        if self.auto_fit or self.qt_pixmap is None:
+            self.refit_view_if_auto()
+            return
+        # 用户手动缩放/平移过（auto_fit=False）：倍率和视角要保留，但 offset 是
+        # 按旧尺寸算的，框一变图像就会被画到框外（表现成「只显示一半」）。
+        # 把视图平移尺寸差的一半，让图像中心跟着框中心走。
+        old = event.oldSize()
+        if old.width() > 0 and old.height() > 0:
+            dx = (self.annotate_image_label.width() - old.width()) // 2
+            dy = (self.annotate_image_label.height() - old.height()) // 2
+            if dx or dy:
+                self.offset = QPoint(self.offset.x() + dx, self.offset.y() + dy)
+                self.annotate_image_label.update()
 
     def on_label_show(self, event):
         """页面首次显示 -> 延迟一拍补适配（此刻布局刚生效，尺寸才是真的）"""

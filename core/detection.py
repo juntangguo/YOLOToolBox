@@ -1,4 +1,3 @@
-import sys
 import time
 import cv2
 import numpy as np
@@ -8,15 +7,15 @@ from mss import mss
 from PyQt6.QtWidgets import (QApplication, QLabel, QComboBox, QSlider, QCheckBox,
                              QPushButton, QGroupBox, QVBoxLayout, QHBoxLayout, QFormLayout,
                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-                             QListWidget, QFileDialog, QMessageBox, QWidget, QGridLayout)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap, QColor, QCursor
+                             QListWidget, QFileDialog, QMessageBox, QWidget, QGridLayout,
+                             QFrame, QScrollArea, QSizePolicy)
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor
 from ultralytics import YOLO
-from .utils import (cv_img_to_qt, imread_unicode, imwrite_unicode,
+from .utils import (imread_unicode, imwrite_unicode,
                     ZoomableImageLabel, LoadingOverlay, set_variant,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
-from .settings import (get_section, set_section, save as flush_settings,
-                       app_resource)
+from .settings import get_section, set_section, app_resource
 from . import theme
 
 class VideoThread(QThread):
@@ -313,6 +312,7 @@ class DetectionModule:
         self.latest_frame = None  # 最新的检测帧（用于保存）
         self.latest_detections = []  # 最新的检测结果数据
         self.current_file_type = None  # 'image' / 'video' / 'camera' / 'screen'
+        self._result_rows = []
         self.agnostic_nms = True  # 跨类别 NMS（图片识别兜底默认，UI 初始化后以复选框为准）
 
         # 文件夹批量识别状态
@@ -351,48 +351,50 @@ class DetectionModule:
         return app_resource("yolov8n.pt") or "yolov8n.pt"
 
     @staticmethod
-    def _field_label(text):
-        """分组内的小字段名（比正文弱一档，避免和分组标题抢视线）"""
-        lab = QLabel(text)
-        lab.setStyleSheet(
-            f"color:{theme.TEXT_MUTE};font-size:{theme.FS_SMALL}px;background:transparent;")
-        return lab
+    def _label(text, role):
+        label = QLabel(text)
+        label.setProperty("role", role)
+        return label
 
     def init_ui(self, tab_detect):
         layout = tab_detect.layout()
         if not layout:
             layout = QHBoxLayout(tab_detect)
 
-        # --- 左侧控制面板 ---
-        controls_layout = QVBoxLayout()
-        controls_layout.setSpacing(8)
+        layout.setSpacing(14)
+        left_widget = QWidget(tab_detect)
+        left_widget.setFixedWidth(324)
+        controls_layout = QVBoxLayout(left_widget)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(10)
 
-        # 1. 「输入源」：识别模式 + 桌面识别才用得到的屏幕选择，合成一张卡片
-        #    （原来「识别模式」分组里只有一个下拉框，属于空壳分组，白占一层边框）
-        mode_group = QGroupBox("输入源")
-        mode_layout = QVBoxLayout()
-        mode_layout.setSpacing(6)
+        control_group = QGroupBox("识别设置")
+        control_layout = QVBoxLayout(control_group)
+        control_layout.setSpacing(8)
+        input_layout = QFormLayout()
         self.detect_mode_combo = QComboBox()
-        self.detect_mode_combo.addItems(["📂 图片/视频识别", "📹 摄像头识别", "🖥️ 桌面识别"])
-        # 连接信号到槽函数，用于控制输入源设置的可见性
+        self.detect_mode_combo.addItems(["图片 / 视频", "摄像头", "桌面"])
         self.detect_mode_combo.currentIndexChanged.connect(self.on_detect_mode_changed)
-        mode_layout.addWidget(self._field_label("识别模式"))
-        mode_layout.addWidget(self.detect_mode_combo)
+        input_layout.addRow("输入源", self.detect_mode_combo)
 
-        # 屏幕选择：用无边框 QWidget 包着，便于整块显隐，同时不与卡片边框重叠
-        self.screen_group = QWidget()
-        screen_layout = QVBoxLayout(self.screen_group)
-        screen_layout.setContentsMargins(0, 8, 0, 0)
-        screen_layout.setSpacing(6)
+        self.det_model_combo = QComboBox()
+        self.det_model_combo.addItems(["yolov8n.pt", "yolov8s.pt", "自定义..."])
+        self.det_model_combo.currentTextChanged.connect(self.select_detect_model)
+        input_layout.addRow("推理模型", self.det_model_combo)
+        control_layout.addLayout(input_layout)
+
+        self.screen_group = QWidget(control_group)
+        screen_layout = QFormLayout(self.screen_group)
+        screen_layout.setContentsMargins(0, 0, 0, 0)
         self.monitor_combo = QComboBox()
         # 获取屏幕列表
         try:
             with mss() as sct:
                 for i, m in enumerate(sct.monitors):
                     if i == 0:
-                        self.monitor_combo.addItem(f"全屏拼接 (Index:0)")
+                        self.monitor_combo.addItem("所有显示器")
                     else:
-                        self.monitor_combo.addItem(f"显示器 {i}: {m['width']}x{m['height']}")
+                        self.monitor_combo.addItem(f"显示器 {i} · {m['width']} × {m['height']}")
             # 默认尝试选中第二个选项（通常是主显示器 Index 1）
             if self.monitor_combo.count() > 1:
                 self.monitor_combo.setCurrentIndex(1)
@@ -400,101 +402,112 @@ class DetectionModule:
             self.monitor_combo.addItem("无法检测屏幕")
             print(f"Monitor detect error: {e}")
 
-        screen_layout.addWidget(self._field_label("截取屏幕"))
-        screen_layout.addWidget(self.monitor_combo)
-        self.screen_group.setLayout(screen_layout)
-
-        # 默认隐藏输入源设置，只有在选择桌面识别时才显示
+        screen_layout.addRow("截取屏幕", self.monitor_combo)
         self.screen_group.hide()
-        mode_layout.addWidget(self.screen_group)
-        mode_group.setLayout(mode_layout)
+        control_layout.addWidget(self.screen_group)
 
-        # 2. 模型设置（分组标题已经说明是「推理模型」，不再重复一个「选择模型」标签）
-        model_group = QGroupBox("推理模型")
-        model_layout = QVBoxLayout()
-        model_layout.setSpacing(6)
-        self.det_model_combo = QComboBox()
-        self.det_model_combo.addItems(["yolov8n.pt", "yolov8s.pt", "自定义..."])
-        self.det_model_combo.currentTextChanged.connect(self.select_detect_model)
-        model_layout.addWidget(self.det_model_combo)
-        model_group.setLayout(model_layout)
+        self.file_input_group = QWidget(control_group)
+        file_layout = QVBoxLayout(self.file_input_group)
+        file_layout.setContentsMargins(0, 0, 0, 0)
+        file_layout.setSpacing(6)
+        file_actions = QHBoxLayout()
+        self.btn_select_file = QPushButton("选择识别文件")
+        self.btn_select_file.clicked.connect(self.open_image)
+        self.btn_select_folder = QPushButton("选择图片文件夹")
+        self.btn_select_folder.clicked.connect(self.load_image_folder)
+        file_actions.addWidget(self.btn_select_file, 1)
+        file_actions.addWidget(self.btn_select_folder, 1)
+        file_layout.addLayout(file_actions)
+        self.source_caption = self._label("未选择文件", "muted")
+        self.source_caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        file_layout.addWidget(self.source_caption)
+        control_layout.addWidget(self.file_input_group)
 
-        # 3. 参数调整
-        param_group = QGroupBox("参数调整")
-        param_layout = QFormLayout()
-        
-        self.conf_label = QLabel("置信度: 0.40")
+        action_layout = QHBoxLayout()
+        self.btn_start = QPushButton("开始识别")
+        set_variant(self.btn_start, "primary")
+        self.btn_start.clicked.connect(self.start_detection)
+        self.btn_stop = QPushButton("停止")
+        set_variant(self.btn_stop, "danger")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop_detection)
+        self.btn_save_result = QPushButton("保存结果")
+        self.btn_save_result.clicked.connect(self.save_detection_result)
+        self.btn_save_result.setEnabled(False)
+        action_layout.addWidget(self.btn_start, 2)
+        action_layout.addWidget(self.btn_stop, 1)
+        action_layout.addWidget(self.btn_save_result, 1)
+        control_layout.addLayout(action_layout)
+        controls_layout.addWidget(control_group)
+
+        # 可选控件放进滚动区，缩小窗口时也能直接开始、停止和保存。
+        options_scroll = QScrollArea(left_widget)
+        options_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        options_scroll.setWidgetResizable(True)
+        options_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        options_widget = QWidget()
+        options_layout = QVBoxLayout(options_widget)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.setSpacing(10)
+        options_scroll.setWidget(options_widget)
+        options_scroll.viewport().setAutoFillBackground(False)
+        options_widget.setAutoFillBackground(False)
+        controls_layout.addWidget(options_scroll, 1)
+        layout.addWidget(left_widget)
+
+        param_group = QGroupBox("识别参数")
+        param_layout = QVBoxLayout(param_group)
+        param_toggle = QPushButton("展开参数")
+        set_variant(param_toggle, "ghost")
+        param_toggle.setCheckable(True)
+        param_layout.addWidget(param_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        param_fields = QWidget(param_group)
+        param_form = QFormLayout(param_fields)
+        param_form.setContentsMargins(0, 0, 0, 0)
+        param_toggle.toggled.connect(param_fields.setVisible)
+        param_toggle.toggled.connect(
+            lambda expanded: param_toggle.setText("收起参数" if expanded else "展开参数"))
+        param_fields.hide()
+        param_layout.addWidget(param_fields)
+
+        self.conf_label = self._label("置信度  0.40", "muted")
         self.conf_slider = QSlider(Qt.Orientation.Horizontal)
         self.conf_slider.setRange(1, 99)
         self.conf_slider.setValue(40)
         self.conf_slider.valueChanged.connect(self.update_detect_params)
 
-        self.iou_label = QLabel("IoU 阈值: 0.45")
+        self.iou_label = self._label("IoU 阈值  0.45", "muted")
         self.iou_slider = QSlider(Qt.Orientation.Horizontal)
         self.iou_slider.setRange(1, 99)
         self.iou_slider.setValue(45)
         self.iou_slider.valueChanged.connect(self.update_detect_params)
 
         # 跨类别 NMS：同一目标被多类同时识别时只保留 conf 最高的，避免重复框
-        self.agnostic_nms_check = QCheckBox("跨类别去重 (NMS)")
+        self.agnostic_nms_check = QCheckBox("跨类别去重（NMS）")
         self.agnostic_nms_check.setChecked(True)
         self.agnostic_nms_check.setToolTip(
-            "关闭时只对同类框去重；开启后跨类也去重（推荐）\n"
-            "适合 25 类虫情这种类别间视觉重叠严重的场景"
+            "开启后，重叠框也会跨类别比较，保留置信度更高的结果。"
         )
         self.agnostic_nms_check.stateChanged.connect(self.update_detect_params)
 
-        param_layout.addRow(self.conf_label, self.conf_slider)
-        param_layout.addRow(self.iou_label, self.iou_slider)
-        param_layout.addRow("", self.agnostic_nms_check)
-        param_group.setLayout(param_layout)
+        param_form.addRow(self.conf_label, self.conf_slider)
+        param_form.addRow(self.iou_label, self.iou_slider)
+        param_form.addRow(self.agnostic_nms_check)
 
-        # 4. 功能按钮（主次分明：开始识别=主操作，停止=危险，其余=次要）
-        btn_group = QGroupBox("功能控制")
-        btn_layout = QVBoxLayout()
-        btn_layout.setSpacing(8)
-        
-        # 选择图片文件夹按钮（文件夹内批量浏览识别）
-        self.btn_select_folder = QPushButton("📂 选择图片文件夹")
-        self.btn_select_folder.clicked.connect(self.load_image_folder)
-
-        # 选择识别文件按钮
-        self.btn_select_file = QPushButton("📁 选择识别文件")
-        self.btn_select_file.clicked.connect(self.open_image)
-        
-        # 开始和停止按钮
-        self.btn_start = QPushButton("▶ 开始识别")
-        set_variant(self.btn_start, "primary")
-        self.btn_start.clicked.connect(self.start_detection)
-        self.btn_stop = QPushButton("⏹ 停止识别")
-        set_variant(self.btn_stop, "danger")
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop_detection)
-        
-        # 保存结果按钮
-        self.btn_save_result = QPushButton("💾 保存结果")
-        self.btn_save_result.clicked.connect(self.save_detection_result)
-        self.btn_save_result.setEnabled(False)  # 初始禁用，检测完成后启用
-        
-        btn_layout.addWidget(self.btn_select_folder)
-        btn_layout.addWidget(self.btn_select_file)
-        btn_layout.addWidget(self.btn_start)
-        btn_layout.addWidget(self.btn_stop)
-        btn_layout.addWidget(self.btn_save_result)
-        
-        # 视频播放控制按钮（初始隐藏）
-        video_controls_group = QGroupBox("视频控制")
-        video_controls_layout = QVBoxLayout()
+        self.video_controls_group = QGroupBox("视频播放")
+        video_controls_layout = QVBoxLayout(self.video_controls_group)
         
         # 播放控制按钮行
         playback_controls = QHBoxLayout()
-        self.btn_rewind = QPushButton("⏪ 后退")
+        self.btn_rewind = QPushButton("后退")
+        self.btn_rewind.setToolTip("跳到更早的画面")
         set_variant(self.btn_rewind, "ghost")
         self.btn_rewind.clicked.connect(self.rewind_video)
-        self.btn_play_pause = QPushButton("⏯ 暂停")
+        self.btn_play_pause = QPushButton("暂停")
         set_variant(self.btn_play_pause, "ghost")
         self.btn_play_pause.clicked.connect(self.toggle_video_pause)
-        self.btn_forward = QPushButton("⏩ 快进")
+        self.btn_forward = QPushButton("快进")
+        self.btn_forward.setToolTip("跳到更晚的画面")
         set_variant(self.btn_forward, "ghost")
         self.btn_forward.clicked.connect(self.forward_video)
         
@@ -505,39 +518,29 @@ class DetectionModule:
         
         # 播放速度控制
         speed_layout = QHBoxLayout()
-        speed_layout.addWidget(QLabel("播放速度:"))
+        speed_layout.addWidget(self._label("播放速度", "muted"))
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.speed_slider.setRange(1, 30)  # 0.1x到3.0x
         self.speed_slider.setValue(10)  # 默认1.0x
         self.speed_slider.valueChanged.connect(self.change_video_speed)
-        self.speed_label = QLabel("1.0x")
+        self.speed_label = self._label("1.0×", "muted")
         
         speed_layout.addWidget(self.speed_slider)
         speed_layout.addWidget(self.speed_label)
         video_controls_layout.addLayout(speed_layout)
         
-        video_controls_group.setLayout(video_controls_layout)
-        video_controls_group.hide()  # 初始隐藏
-        
-        # 将视频控制组添加到功能按钮布局
-        btn_layout.addWidget(video_controls_group)
-        
-        # 保存视频控制组引用
-        self.video_controls_group = video_controls_group
-        
-        btn_group.setLayout(btn_layout)
+        self.video_controls_group.hide()
 
-        # 5.5 文件夹图片列表（批量识别时点击切换，类似标注页）
-        folder_group = QGroupBox("📂 图片文件夹")
-        folder_layout = QVBoxLayout()
+        self.folder_group = QGroupBox("文件夹浏览")
+        folder_layout = QVBoxLayout(self.folder_group)
         nav_layout = QHBoxLayout()
-        self.btn_prev_img = QPushButton("◀ 上一张")
+        self.btn_prev_img = QPushButton("上一张")
         set_variant(self.btn_prev_img, "ghost")
         self.btn_prev_img.setEnabled(False)
         self.btn_prev_img.clicked.connect(self.show_prev_image)
-        self.folder_progress_label = QLabel("未加载")
+        self.folder_progress_label = self._label("未加载", "muted")
         self.folder_progress_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.btn_next_img = QPushButton("下一张 ▶")
+        self.btn_next_img = QPushButton("下一张")
         set_variant(self.btn_next_img, "ghost")
         self.btn_next_img.setEnabled(False)
         self.btn_next_img.clicked.connect(self.show_next_image)
@@ -549,46 +552,59 @@ class DetectionModule:
         self.img_list = QListWidget()
         self.img_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.img_list.itemClicked.connect(self.on_folder_image_clicked)
-        self.img_list.setMinimumHeight(64)
+        self.img_list.setMinimumHeight(96)
+        self.img_list.setMaximumHeight(164)
         folder_layout.addWidget(self.img_list)
-        folder_group.setLayout(folder_layout)
+        self.folder_group.hide()
+        options_layout.addWidget(self.video_controls_group)
+        options_layout.addWidget(self.folder_group)
+        options_layout.addWidget(param_group)
+        options_layout.addStretch(1)
 
-        # 6. 数据表格
-        data_group = QGroupBox("实时结果")
-        data_layout = QVBoxLayout()
+        preview = QWidget(tab_detect)
+        preview_layout = QVBoxLayout(preview)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(10)
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(self._label("识别预览", "sectionTitle"))
+        preview_header.addStretch(1)
+        self.preview_status = self._label("等待输入", "status")
+        preview_header.addWidget(self.preview_status)
+        preview_layout.addLayout(preview_header)
+
+        data_group = QGroupBox("检测结果", preview)
+        data_layout = QVBoxLayout(data_group)
+        data_layout.setSpacing(5)
+        self.result_count = self._label("0 个目标", "muted")
+        data_layout.addWidget(self.result_count, 0, Qt.AlignmentFlag.AlignRight)
         self.result_table = QTableWidget()
         self.result_table.setColumnCount(3)
-        self.result_table.setHorizontalHeaderLabels(["类别", "置信度", "坐标"])
+        self.result_table.setHorizontalHeaderLabels(["类别", "置信度", "框左上角 (x, y)"])
         self.result_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.result_table.verticalHeader().setVisible(False)
         self.result_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.result_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.result_table.setAlternatingRowColors(True)
+        self.result_table.setShowGrid(False)
+        self.result_table.setMinimumHeight(88)
+        self.result_table.setMaximumHeight(140)
         data_layout.addWidget(self.result_table)
-        data_group.setLayout(data_layout)
 
-        # screen_group 已经并进「输入源」卡片，不再单独占一层
-        controls_layout.addWidget(mode_group)
-        controls_layout.addWidget(model_group)
-        controls_layout.addWidget(param_group)
-        controls_layout.addWidget(btn_group)
-        controls_layout.addWidget(folder_group)
-        controls_layout.addWidget(data_group)
-
-        # 将左侧面板添加到主布局
-        left_widget = QWidget()
-        left_widget.setLayout(controls_layout)
-        left_widget.setFixedWidth(320)
-        layout.addWidget(left_widget)
+        self._result_refresh_timer = QTimer(tab_detect)
+        self._result_refresh_timer.setSingleShot(True)
+        self._result_refresh_timer.setInterval(100)
+        self._result_refresh_timer.timeout.connect(self._flush_result_table)
 
         # --- 右侧显示区域（图片 + 识别等待遮罩层叠加） ---
         # 关键：所有控件构造时显式传 parent，不依赖 addWidget 的隐式 reparent
         #（PyQt6 下布局未安装完成的时序会让 addWidget 不挂父链，导致整块不可见）
         # 图片与遮罩先叠在一层上，整层再套「比例框」—— 显示框会锁成图片的宽高比，
         # 图片正好铺满，不会在两侧留出画布底色的空条。
-        self._display_stack = QWidget(tab_detect)
+        self._display_stack = QWidget(preview)
         _disp_grid = QGridLayout(self._display_stack)
         _disp_grid.setContentsMargins(0, 0, 0, 0)
         self.image_label = ZoomableImageLabel(self._display_stack)
-        self.image_label.setText("等待输入...\n(若桌面识别无限放大，请在左上角切换屏幕)")
+        self.image_label.setText("选择文件或实时输入源，然后开始识别")
         _disp_grid.addWidget(self.image_label, 0, 0)
         # 等待动画遮罩：与图片同格重叠，默认隐藏
         self.loading_overlay = LoadingOverlay(self._display_stack)
@@ -597,11 +613,13 @@ class DetectionModule:
 
         self.image_frame = AspectRatioFrame(self._display_stack,
                                             ratio=DEFAULT_IMAGE_RATIO,
-                                            parent=tab_detect)
+                                            parent=preview)
         self._display_container = self.image_frame   # 兼容既有名字
         self.image_label.set_size_callback(
             lambda iw, ih: self.image_frame.set_ratio(iw / max(1, ih)))
-        layout.addWidget(self.image_frame, 1)
+        preview_layout.addWidget(self.image_frame, 1)
+        preview_layout.addWidget(data_group)
+        layout.addWidget(preview, 1)
 
         # 支持左右方向键切换文件夹图片（与标注页习惯一致；仅文件夹模式生效）
         self.image_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -624,6 +642,7 @@ class DetectionModule:
 
         # 恢复上次的模型 / 阈值 / 文件夹（避免每次启动重新选择）
         self._restore_settings()
+        self.on_detect_mode_changed(self.detect_mode_combo.currentIndex())
 
     # ================= 参数持久化 =================
 
@@ -742,7 +761,7 @@ class DetectionModule:
                 self.image_label.setText(
                     f"已恢复上次文件夹 ({idx + 1}/{len(files)})\n"
                     f"{Path(self.current_file).name}\n"
-                    f"点击「▶ 开始识别」，或用 ◀ ▶ / 方向键切换图片"
+                    "点击「开始识别」，或用左右方向键切换图片"
                 )
                 restored = True
 
@@ -757,7 +776,7 @@ class DetectionModule:
                 self.image_label.set_image(img, detections=[])
             else:
                 self.image_label.setText(
-                    f"已恢复上次文件: {Path(last_file).name}\n点击「▶ 开始识别」"
+                    f"已恢复上次文件：{Path(last_file).name}\n点击「开始识别」"
                 )
 
     def save_settings(self):
@@ -862,8 +881,8 @@ class DetectionModule:
     def update_detect_params(self):
         conf = self.conf_slider.value() / 100.0
         iou = self.iou_slider.value() / 100.0
-        self.conf_label.setText(f"置信度: {conf:.2f}")
-        self.iou_label.setText(f"IoU 阈值: {iou:.2f}")
+        self.conf_label.setText(f"置信度  {conf:.2f}")
+        self.iou_label.setText(f"IoU 阈值  {iou:.2f}")
 
         # 跨类别 NMS 开关状态
         agnostic_nms = self.agnostic_nms_check.isChecked()
@@ -884,24 +903,41 @@ class DetectionModule:
 
 
     def update_table_data(self, detections):
-        self.result_table.setRowCount(0)
-        self.result_table.setRowCount(len(detections))
-        for i, det in enumerate(detections):
-            item_cls = QTableWidgetItem(det['class'])
-            item_cls.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.result_table.setItem(i, 0, item_cls)
+        rows = [
+            (det['class'], f"{det['conf']:.2%}",
+             f"({int(det['box'][0])}, {int(det['box'][1])})", det['conf'] > 0.7)
+            for det in detections
+        ]
+        if rows == self._result_rows:
+            return
 
-            conf_val = f"{det['conf']:.2%}"
-            item_conf = QTableWidgetItem(conf_val)
-            item_conf.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_conf.setForeground(QColor(theme.OK if det['conf'] > 0.7 else theme.WARN))
-            self.result_table.setItem(i, 1, item_conf)
+        table = self.result_table
+        old_rows = self._result_rows
+        colors = {True: QColor(theme.OK), False: QColor(theme.WARN)}
+        table.setUpdatesEnabled(False)
+        try:
+            if len(rows) != len(old_rows):
+                table.setRowCount(len(rows))
+                self.result_count.setText(f"{len(rows)} 个目标")
+            for row, values in enumerate(rows):
+                previous = old_rows[row] if row < len(old_rows) else None
+                for column, text in enumerate(values[:3]):
+                    if previous is None:
+                        item = QTableWidgetItem(text)
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                        table.setItem(row, column, item)
+                    elif previous[column] != text:
+                        table.item(row, column).setText(text)
+                if previous is None or previous[3] != values[3]:
+                    table.item(row, 1).setForeground(colors[values[3]])
+        finally:
+            table.setUpdatesEnabled(True)
+        self._result_rows = rows
 
-            box = det['box']
-            coord_str = f"({int(box[0])}, {int(box[1])})"
-            item_coord = QTableWidgetItem(coord_str)
-            item_coord.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.result_table.setItem(i, 2, item_coord)
+    def _flush_result_table(self):
+        self._result_refresh_timer.stop()
+        if not self._closing:
+            self.update_table_data(self.latest_detections)
 
     def _infer_busy_hint(self):
         """后台单图推理进行中时提示并返回 True（用于并发保护）"""
@@ -1001,11 +1037,15 @@ class DetectionModule:
     def _update_folder_nav(self):
         """刷新上一张/下一张可用状态与当前序号"""
         n = len(self.folder_images)
-        self.btn_prev_img.setEnabled(self.folder_index > 0)
-        self.btn_next_img.setEnabled(0 <= self.folder_index < n - 1)
+        self.folder_group.setVisible(n > 0 and self.detect_mode_combo.currentIndex() == 0)
+        browse = not (self.is_running or self._closing or self._stopping)
+        self.btn_prev_img.setEnabled(browse and self.folder_index > 0)
+        self.btn_next_img.setEnabled(browse and 0 <= self.folder_index < n - 1)
         self.folder_progress_label.setText(
             f"{self.folder_index + 1} / {n}" if n else "未加载"
         )
+        self.source_caption.setText(Path(self.current_file).name if self.current_file else "未选择文件")
+        self.source_caption.setToolTip(str(self.current_file) if self.current_file else "")
 
     def open_image(self):
         if self._closing or self._stopping or self._stream_busy():
@@ -1018,6 +1058,7 @@ class DetectionModule:
         if fname:
             self.current_file = fname
             file_name = Path(fname).name
+            self.preview_status.setText("已选择文件")
 
             # 与文件夹模式联动：单文件若在文件夹列表中则定位，否则退出文件夹模式
             if fname in self.folder_images:
@@ -1043,12 +1084,13 @@ class DetectionModule:
                     self.image_label.set_image(img, detections=[])
                 else:
                     self.image_label.clear_image()
-                    self.image_label.setText(f"图片预览失败: {file_name}")
+                    self.image_label.setText(f"图片预览失败：{file_name}")
+                    self.preview_status.setText("读取失败")
             # 如果是视频文件，显示文本提示
             elif ext == '.mp4':
-                self.image_label.setText(f"已选择视频: {file_name}\n点击'开始识别'进行播放")
+                self.image_label.setText(f"已选择视频：{file_name}\n点击「开始识别」播放")
             else:
-                self.image_label.setText(f"已选择文件: {file_name}")
+                self.image_label.setText(f"已选择文件：{file_name}")
 
             self.save_settings()  # 记住这次选的文件 / 文件夹
 
@@ -1099,6 +1141,7 @@ class DetectionModule:
             idx = self.folder_images.index(path)
             sub = f"{idx + 1} / {len(self.folder_images)}  ·  {name}"
         self.loading_overlay.start_loading("正在识别…", sub)
+        self.preview_status.setText("图片识别中")
 
         worker = InferenceWorker(self.model, path, conf, iou, self.agnostic_nms)
         self._infer_worker = worker
@@ -1128,10 +1171,12 @@ class DetectionModule:
         self.latest_detections = detections
         self.current_file_type = 'image'
         self._update_save_button_state()
+        self.preview_status.setText("识别完成")
 
     def _on_infer_failed(self, msg):
         self.image_label.clear_image()
         self.image_label.setText(msg)
+        self.preview_status.setText("识别失败")
 
     def _on_infer_thread_finished(self, worker):
         """线程收尾：清理引用；有排队请求则自动续跑，否则关闭遮罩"""
@@ -1159,17 +1204,19 @@ class DetectionModule:
                 return
         
         # 显示处理中状态
-        self.image_label.setText("视频处理中...")
+        self.image_label.setText("正在读取视频…")
         
         # 检查视频文件是否可打开
         cap = cv2.VideoCapture(fname)
         if not cap.isOpened():
             self.image_label.setText("视频文件打开失败")
+            self.preview_status.setText("读取失败")
             return
         cap.release()
         
         # 设置UI为运行状态
         self._set_ui_running(True)
+        self.preview_status.setText("视频识别中")
         
         # 创建并启动视频播放线程
         self.video_player_thread = VideoPlayerThread(fname, self.model)
@@ -1206,7 +1253,8 @@ class DetectionModule:
         
         # 只有当视频正常播放完毕（而不是手动暂停）时，才显示完成信息
         if self.is_running:
-            self.image_label.setText("视频识别完成")
+            self.preview_status.setText("视频识别完成")
+            self._flush_result_table()
             self._set_ui_running(False)
 
     def _start_video_thread(self, source_type):
@@ -1222,6 +1270,7 @@ class DetectionModule:
                 return 
 
         self._set_ui_running(True)
+        self.preview_status.setText("摄像头识别中" if source_type == 'camera' else "桌面识别中")
 
         self.video_thread = VideoThread(source_type=source_type)
         # 直接传递已加载的模型对象
@@ -1255,11 +1304,13 @@ class DetectionModule:
         if cv_img is None or not cv_img.size: return
         # 视频流：保持用户当前的缩放/平移状态，避免每帧 fit 覆盖用户的视图
         self.image_label.set_image(cv_img, detections=detections, reset_view=False)
-        self.update_table_data(detections)
         
         # 更新最新检测结果
         self.latest_frame = cv_img
         self.latest_detections = detections
+        # 只降低表格的刷新频率。画面和用于保存的帧仍逐帧更新。
+        if not self._result_refresh_timer.isActive():
+            self._result_refresh_timer.start()
         self.current_file_type = source_type or (
             'video' if self.video_player_thread is not None
             else getattr(self.video_thread, 'source_type', 'image'))
@@ -1271,6 +1322,7 @@ class DetectionModule:
         self._closing = self._closing or closing
         if self._stopping:
             return
+        was_active = self.is_running or self._infer_worker is not None
         self._stopping = True
         self._pending_infer_path = None
         # 先移除活动身份，再等待；旧信号即使稍后送达也不会启动下一张。
@@ -1289,16 +1341,18 @@ class DetectionModule:
         finally:
             self._stopping = False
             self.loading_overlay.finish_loading()
+            if self._result_refresh_timer.isActive():
+                self._flush_result_table()
             self.show_video_controls(False)
             self._set_ui_running(False)
+            if was_active and not self._closing:
+                self.preview_status.setText("已停止")
 
     def on_detect_mode_changed(self, index):
-        """当识别模式改变时，控制输入源设置的可见性"""
-        # 只有选择桌面识别模式（索引2）时才显示输入源设置
-        if index == 2:
-            self.screen_group.show()
-        else:
-            self.screen_group.hide()
+        """仅显示当前输入源需要的控件。"""
+        self.screen_group.setVisible(index == 2)
+        self.file_input_group.setVisible(index == 0)
+        self._update_folder_nav()
     
     def _set_ui_running(self, is_running):
         """统一管理按钮状态"""
@@ -1328,9 +1382,11 @@ class DetectionModule:
             self.video_player_thread.toggle_pause()
             # 更新按钮文本
             if self.video_player_thread._pause_flag:
-                self.btn_play_pause.setText("▶ 继续")
+                self.btn_play_pause.setText("继续")
+                self.preview_status.setText("视频已暂停")
             else:
-                self.btn_play_pause.setText("⏯ 暂停")
+                self.btn_play_pause.setText("暂停")
+                self.preview_status.setText("视频识别中")
     
     def forward_video(self):
         """视频快进5秒"""
@@ -1345,7 +1401,7 @@ class DetectionModule:
     def change_video_speed(self):
         """改变视频播放速度"""
         speed_value = self.speed_slider.value() / 10.0  # 转换为0.1x到3.0x
-        self.speed_label.setText(f"{speed_value}x")
+        self.speed_label.setText(f"{speed_value}×")
         if self.video_player_thread:
             self.video_player_thread.set_speed(speed_value)
         # 参数记忆：只写内存不落盘
@@ -1354,10 +1410,7 @@ class DetectionModule:
     def show_video_controls(self, show=True):
         """显示或隐藏视频控制按钮"""
         self.video_controls_group.setVisible(show)
-        if show:
-            self.btn_play_pause.setText("⏯ 暂停")
-        else:
-            self.btn_play_pause.setText("⏯ 暂停")
+        self.btn_play_pause.setText("暂停")
     
     def save_detection_result(self):
         """保存当前检测结果"""

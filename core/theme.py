@@ -14,10 +14,10 @@ from string import Template
 # 颜色令牌
 # --------------------------------------------------------------------------
 # 层级背景：窗口底 -> 卡片 -> 交替行
-BG = '#f2f4f8'
+BG = '#f4f6fa'
 SURFACE = '#ffffff'
-SURFACE_ALT = '#edf1f7'
-SURFACE_SUNK = '#e7ebf2'          # 内凹区域（表格头、图表底）
+SURFACE_ALT = '#f4f6fa'
+SURFACE_SUNK = '#edf1f6'          # 内凹区域（表格头、图表底）
 
 # 描边
 BORDER = '#dde3ec'
@@ -25,9 +25,9 @@ BORDER_SOFT = '#eaeef5'
 BORDER_STRONG = '#c6cfdd'
 
 # 文字
-TEXT = '#1b2230'
-TEXT_SUB = '#57617a'
-TEXT_MUTE = '#8b94a6'
+TEXT = '#202a3a'
+TEXT_SUB = '#4d5c73'
+TEXT_MUTE = '#69788e'
 TEXT_ON_ACCENT = '#ffffff'
 
 # 强调色（全应用**唯一**的主色）
@@ -46,15 +46,16 @@ DANGER_BORDER = '#eeb9b9'
 
 # 图像画布：图像查看/标注区保留中性深色（Photoshop / labelImg / CVAT 都这样），
 # 一是让图像本身成为视觉焦点，二是框线与十字线在深底上对比度更好。
-CANVAS = '#333a44'
-CANVAS_BORDER = '#c6cfdd'
+CANVAS = '#293345'
+CANVAS_BORDER = '#d2dae6'
+CANVAS_TEXT = '#c8d3e4'
 
 # 字号 / 圆角 / 间距
 FS = 13
 FS_SMALL = 12
 FS_MICRO = 11
-R_CARD = 8
-R_CTRL = 6
+R_CARD = 10
+R_CTRL = 7
 
 # 类别色盘 —— 叠加在**深色画布**上的框线（要亮、要分得开）
 PALETTE = [
@@ -108,8 +109,8 @@ QGroupBox {
     background-color: $SURFACE;
     border: 1px solid $BORDER;
     border-radius: ${R_CARD}px;
-    margin-top: 14px;
-    padding: 4px 10px 8px 10px;
+    margin-top: 13px;
+    padding: 3px 7px 6px;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
@@ -123,6 +124,16 @@ QGroupBox::title {
 }
 
 QLabel { background: transparent; }
+QLabel[role="muted"] { color: $TEXT_MUTE; font-size: ${FS_SMALL}px; }
+QLabel[role="sectionTitle"] { color: $TEXT; font-size: ${FS}px; font-weight: 600; }
+QLabel[role="status"] {
+    color: $TEXT_SUB;
+    background-color: $SURFACE_ALT;
+    border: 1px solid $BORDER_SOFT;
+    border-radius: ${R_CTRL}px;
+    padding: 4px 8px;
+    font-size: ${FS_SMALL}px;
+}
 
 /* ============================ 按钮 ============================ */
 /* 默认 = 次要操作：白底描边。主操作/危险操作用 variant 属性区分，
@@ -130,17 +141,19 @@ QLabel { background: transparent; }
 QPushButton {
     background-color: $SURFACE;
     color: $TEXT;
-    border: 1px solid $BORDER_STRONG;
+    border: 1px solid $BORDER;
     border-radius: ${R_CTRL}px;
     padding: 4px 10px;
+    min-height: 18px;
     font-size: ${FS}px;
 }
 QPushButton:hover {
     background-color: $ACCENT_SOFT;
-    border-color: $ACCENT;
+    border-color: $BORDER_STRONG;
     color: $ACCENT;
 }
 QPushButton:pressed { background-color: #dbe7ff; }
+QPushButton:focus { border-color: $ACCENT; }
 QPushButton:disabled {
     background-color: $SURFACE_ALT;
     color: $TEXT_MUTE;
@@ -168,9 +181,9 @@ QPushButton[variant="primary"]:hover {
 }
 QPushButton[variant="primary"]:pressed { background-color: $ACCENT_PRESS; }
 QPushButton[variant="primary"]:disabled {
-    background-color: $ACCENT_DISABLED;
-    border-color: $ACCENT_DISABLED;
-    color: $TEXT_ON_ACCENT;
+    background-color: $SURFACE_SUNK;
+    border-color: $BORDER;
+    color: $TEXT_MUTE;
 }
 QPushButton[variant="primary"]:checked {
     background-color: $ACCENT_PRESS;
@@ -227,7 +240,8 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     color: $TEXT;
     border: 1px solid $BORDER_STRONG;
     border-radius: ${R_CTRL}px;
-    padding: 3px 8px;
+    padding: 4px 8px;
+    min-height: 17px;
     selection-background-color: $ACCENT_SOFT;
     selection-color: $TEXT;
 }
@@ -238,6 +252,7 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     color: $TEXT_MUTE;
 }
 QComboBox::drop-down { border: none; width: 22px; }
+QComboBox QLineEdit { background: transparent; border: none; padding: 0; }
 
 /* 下拉弹层 */
 QComboBox QAbstractItemView {
@@ -373,7 +388,7 @@ QScrollBar::add-line, QScrollBar::sub-line {
 QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 
 /* ============================ 标签页 ============================ */
-/* 下划线式页签：内容区背景保持不变，只靠 2px 主色线标记当前页 */
+/* 当前页同时用浅色背景和下边线标记，避免仅靠文字颜色区分。 */
 QTabWidget::pane {
     border: none;
     border-top: 1px solid $BORDER;
@@ -383,14 +398,17 @@ QTabBar { background: transparent; }
 QTabBar::tab {
     background: transparent;
     color: $TEXT_SUB;
-    padding: 9px 18px;
-    margin-right: 2px;
+    padding: 8px 16px;
+    margin-right: 4px;
     border: none;
+    border-top-left-radius: ${R_CTRL}px;
+    border-top-right-radius: ${R_CTRL}px;
     border-bottom: 2px solid transparent;
     font-size: ${FS}px;
 }
 QTabBar::tab:hover { color: $ACCENT; background: $SURFACE_ALT; }
 QTabBar::tab:selected {
+    background-color: $ACCENT_SOFT;
     color: $ACCENT;
     border-bottom: 2px solid $ACCENT;
     font-weight: 600;
@@ -398,6 +416,8 @@ QTabBar::tab:selected {
 
 /* ============================ 容器 / 其它 ============================ */
 QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget#qt_scrollarea_viewport,
+QScrollArea > QWidget#qt_scrollarea_viewport > QWidget { background-color: $BG; }
 QSplitter::handle { background: $BORDER; }
 QSplitter::handle:horizontal { width: 2px; }
 QSplitter::handle:vertical { height: 2px; }

@@ -274,6 +274,42 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(player.iou, .62)
         self.assertFalse(player.agnostic_nms)
 
+    def test_live_results_flush_latest_detection_on_stop(self):
+        first = [{'class': 'first', 'conf': .9, 'box': [1, 1, 2, 2]}]
+        latest = [{'class': 'latest', 'conf': .8, 'box': [2, 2, 3, 3]}]
+        self.module._set_ui_running(True)
+        self.module.update_frame(self.image(3), first, 'camera')
+        self.module.update_frame(self.image(7), latest, 'camera')
+
+        self.assertEqual(self.module.result_table.rowCount(), 0)
+        self.assertTrue(self.module._result_refresh_timer.isActive())
+        np.testing.assert_array_equal(self.module.latest_frame, self.image(7))
+        self.assertEqual(self.module.latest_detections, latest)
+
+        self.module.stop_detection()
+
+        self.assertFalse(self.module._result_refresh_timer.isActive())
+        self.assertEqual(self.module.result_table.item(0, 0).text(), 'latest')
+        self.assertTrue(self.module.btn_save_result.isEnabled())
+
+    def test_result_updates_retain_existing_row_selection(self):
+        table = self.module.result_table
+        first = {'class': 'object', 'conf': .9, 'box': [1, 1, 2, 2]}
+        self.module.update_table_data([first])
+        table.selectRow(0)
+
+        changed = dict(first, conf=.8, box=[3, 4, 5, 6])
+        self.module.update_table_data([changed, first])
+
+        self.assertEqual(table.rowCount(), 2)
+        self.assertTrue(table.item(0, 0).isSelected())
+        self.assertEqual(table.item(0, 1).text(), '80.00%')
+        self.assertEqual(table.item(0, 2).text(), '(3, 4)')
+
+        self.module.update_table_data([changed])
+        self.assertEqual(table.rowCount(), 1)
+        self.assertTrue(table.item(0, 0).isSelected())
+
 
 if __name__ == '__main__':
     unittest.main()

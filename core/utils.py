@@ -57,18 +57,28 @@ class StreamRedirector(QObject):
 
 
 def cv_img_to_qt(cv_img):
-    """
-    将 OpenCV 图像转换为 QPixmap
-    [重要修复]：增加了 .copy() 以确保内存安全
-    """
-    rgb_image = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-    h, w, ch = rgb_image.shape
-    bytes_per_line = ch * w
-    # 必须使用 .copy()，否则 rgb_image 被回收后 QImage 会指向垃圾内存导致崩溃
-    qt_image = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
-    
-    # 直接返回原始尺寸的 Pixmap，确保图片完整显示
-    return QPixmap.fromImage(qt_image)
+    """将 OpenCV 帧转换为原始尺寸、独立持有像素的 QPixmap。"""
+    if cv_img.ndim != 3 or cv_img.shape[2] != 3:
+        cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2BGR)
+    frame = np.ascontiguousarray(cv_img)
+    height, width = frame.shape[:2]
+    image = QImage(frame.data, width, height, frame.strides[0], QImage.Format.Format_BGR888)
+    # 转成 Qt 绘制用的格式时拷贝一次，避免先分配 RGB 数组再拷贝 QImage。
+    return QPixmap.fromImage(image.convertToFormat(QImage.Format.Format_RGB32))
+
+
+def draw_visible_pixmap(painter, pixmap, target, viewport):
+    """将原图的可见区域映射到画布，避免分配整张放大位图。"""
+    visible = target.intersected(viewport)
+    if visible.isEmpty():
+        return
+    sx = pixmap.width() / target.width()
+    sy = pixmap.height() / target.height()
+    source = QRectF(
+        (visible.x() - target.x()) * sx, (visible.y() - target.y()) * sy,
+        visible.width() * sx, visible.height() * sy,
+    )
+    painter.drawPixmap(visible, pixmap, source)
 
 
 def imread_unicode(path):
@@ -408,7 +418,7 @@ class ZoomableImageLabel(QLabel):
         self.setStyleSheet(
             f"background-color: {theme.CANVAS};"
             f" border: 1px solid {theme.CANVAS_BORDER};"
-            f" border-radius: {theme.R_CTRL}px; color: #9aa6b6;"
+            f" border-radius: {theme.R_CTRL}px; color: {theme.CANVAS_TEXT};"
         )
         self._size_cb = None           # 图片尺寸变化回调（见 set_size_callback）
 
@@ -416,6 +426,7 @@ class ZoomableImageLabel(QLabel):
         self.qt_pixmap = None          # 原始 QPixmap（用于最终绘制）
         self.img_width = 0
         self.img_height = 0
+        self._fit_cache = None
 
         # 缩放/平移状态
         self.scale_factor = 1.0
@@ -431,10 +442,7 @@ class ZoomableImageLabel(QLabel):
         # 调用方已在 cv_img 上渲染好的检测结果叠加产生两层标签）
         self.detections = []
 
-        # 区域渲染：True 时只绘制视野内的那块图像（见 _paint_visible_region）。
-        # 默认 False，保持识别/标注页原有整图缩放行为不变。
-        # 数据集预览需要放大到几十像素的小目标，若按整图缩放会生成上万像素的
-        # 中间位图（5472x3648 放大 3 倍 = 1.6 万像素宽，几百 MB 内存），故开启。
+        # 预览页可始终直绘可见区域。其他画布仅缓存能放进视口的缩小图。
         self.region_render = False
 
         # 视图「意图」：决定控件尺寸变化时怎么自动适配
@@ -476,26 +484,25 @@ class ZoomableImageLabel(QLabel):
         """
         if cv_img is None or not hasattr(cv_img, 'size') or cv_img.size == 0:
             return
-        rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        bytes_per_line = ch * w
-        qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+        h, w = cv_img.shape[:2]
 
         first_load = self.img_width == 0 or self.img_height == 0
         size_changed = (self.img_width != w or self.img_height != h)
 
-        self.qt_pixmap = QPixmap.fromImage(qimg)
+        self.qt_pixmap = cv_img_to_qt(cv_img)
+        self._fit_cache = None
         self.img_width = w
         self.img_height = h
         # 通知外部（AspectRatioFrame 靠它把显示框锁成图片的宽高比）
-        if callable(getattr(self, '_size_cb', None)):
+        if (first_load or size_changed) and self._size_cb is not None:
             try:
                 self._size_cb(w, h)
             except Exception:
                 pass
         self.detections = list(detections) if detections else []
         # 清空 fallback 文字，避免覆盖图像
-        self.setText("")
+        if self.text():
+            self.setText("")
         # 需要重新适配的三种情况：
         #  1) 本控件的首张图 —— 没有任何「用户视角」需要保留
         #  2) 调用方要求复位（reset_view=True）且图像尺寸发生了变化
@@ -509,6 +516,8 @@ class ZoomableImageLabel(QLabel):
     def clear_image(self):
         """清除图像与检测框，回到文字占位状态"""
         self.qt_pixmap = None
+        self._fit_cache = None
+        self.img_width = self.img_height = 0
         self.detections = []
         self._auto_view = ('fit',)
         self.update()
@@ -648,53 +657,35 @@ class ZoomableImageLabel(QLabel):
         # 尺寸一变就按意图重新适配（拖窗口、或后台 Tab 第一次拿到真实尺寸）
         self.reapply_auto_view()
 
-    def _paint_visible_region(self, painter):
-        """只把「当前视野覆盖的那块图像」缩放贴到屏幕上。
-
-        与整图缩放的差别：整图缩放要先生成 `原图尺寸 × scale` 的中间位图，
-        放大到看清小目标时（scale 常 > 3）中间位图会到上万像素、几百 MB；
-        这里只取视野对应的小块源区域做采样，内存与耗时都只跟控件大小相关。
-        """
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        s = self.scale_factor
-        ox, oy = self.offset.x(), self.offset.y()
-
-        # 视野四角反算回图像坐标，并夹到图像范围内
-        ix0 = max(0.0, (0 - ox) / s)
-        iy0 = max(0.0, (0 - oy) / s)
-        ix1 = min(float(self.img_width), (self.width() - ox) / s)
-        iy1 = min(float(self.img_height), (self.height() - oy) / s)
-        if ix1 <= ix0 or iy1 <= iy0:
-            return
-
-        src = QRectF(ix0, iy0, ix1 - ix0, iy1 - iy0)
-        dst = QRectF(ox + ix0 * s, oy + iy0 * s, (ix1 - ix0) * s, (iy1 - iy0) * s)
-        painter.drawPixmap(dst, self.qt_pixmap, src)
-
     def _on_paint(self, event):
         painter = QPainter(self)
         try:
             # 画布底色统一取自 theme.CANVAS（深色视口，框线/十字线在它上面才够清楚）
             painter.fillRect(self.rect(), QColor(theme.CANVAS))
             if self.qt_pixmap is None:
-                painter.setPen(QColor('#9aa6b6'))
+                painter.setPen(QColor(theme.CANVAS_TEXT))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text() or "等待输入...")
                 return
 
-            if self.region_render:
-                self._paint_visible_region(painter)
-                return
-
-            # 1) 绘制缩放后的图像
-            # 注意：检测结果的可视化由调用方在传入 cv_img 前自行渲染
-            # （如 YOLO 的 results[0].plot()），不再在控件内二次叠加，
-            # 否则会出现两层标签。
-            scaled = self.qt_pixmap.scaled(
-                max(1, int(self.img_width * self.scale_factor)),
-                max(1, int(self.img_height * self.scale_factor)),
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            painter.drawPixmap(self.offset, scaled)
+            width = self.img_width * self.scale_factor
+            height = self.img_height * self.scale_factor
+            target = QRectF(self.offset.x(), self.offset.y(), width, height)
+            dpr = self.devicePixelRatioF()
+            if (not self.region_render and self.scale_factor * dpr < 1
+                    and width <= self.width() and height <= self.height()):
+                size = (max(1, round(width * dpr)), max(1, round(height * dpr)))
+                key = (*size, dpr)
+                if self._fit_cache is None or self._fit_cache[0] != key:
+                    scaled = self.qt_pixmap.scaled(
+                        *size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    scaled.setDevicePixelRatio(dpr)
+                    self._fit_cache = (key, scaled)
+                painter.drawPixmap(self.offset, self._fit_cache[1])
+            else:
+                self._fit_cache = None
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                draw_visible_pixmap(painter, self.qt_pixmap, target, QRectF(self.rect()))
         finally:
             painter.end()

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QColor, QFont, QPalette
 
 # 导入自定义模块
 from core.detection import DetectionModule
@@ -25,8 +25,11 @@ STYLESHEET = theme.stylesheet()
 class YoloSystem(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("YOLO工作台")
+        self.setWindowTitle("YOLO 工作台")
         self.setGeometry(100, 100, 1300, 850)
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(theme.BG))
+        self.setPalette(palette)
         self.setStyleSheet(STYLESHEET)
 
         # 初始化模块
@@ -38,7 +41,7 @@ class YoloSystem(QMainWindow):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         main_layout = QVBoxLayout(main_widget)
-        main_layout.setContentsMargins(5, 5, 5, 5)
+        main_layout.setContentsMargins(10, 8, 10, 10)
 
         # 选项卡控件
         self.tabs = QTabWidget()
@@ -49,9 +52,9 @@ class YoloSystem(QMainWindow):
         self.tab_annotate = QWidget()
         self.tab_dataset = QWidget()
 
-        self.tabs.addTab(self.tab_detect, "🕵️‍♂️ 智能识别")
-        self.tabs.addTab(self.tab_annotate, "📝 数据集标注")
-        self.tabs.addTab(self.tab_dataset, "🗂️ 数据集管理")
+        self.tabs.addTab(self.tab_detect, "智能识别")
+        self.tabs.addTab(self.tab_annotate, "数据集标注")
+        self.tabs.addTab(self.tab_dataset, "数据集管理")
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
         # 初始化各模块

@@ -1,12 +1,14 @@
 import copy
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.support import get_app, isolated_settings
 
 import cv2
 import numpy as np
+from PyQt6.QtCore import QPoint, QPointF
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
 from core.annotation import AnnotationModule
@@ -223,6 +225,44 @@ class AnnotationSafetyTests(unittest.TestCase):
         self.assertEqual(self.module.classes, [])
         self.assertEqual(self.module.boxes[0]['class_id'], 7)
         self.assertFalse(self.module.save_annotation())
+
+    def test_actual_pixels_uses_screen_dpr_without_changing_boxes(self):
+        self.make_dataset(content='0 0.5 0.5 0.2 0.2\n')
+        module = self.module
+        original_boxes = copy.deepcopy(module.boxes)
+        dpr = 1.25
+        with patch.object(module.annotate_image_label, 'devicePixelRatioF', return_value=dpr):
+            module.btn_actual_pixels.click()
+            self.assertFalse(module.auto_fit)
+            self.assertAlmostEqual(module.scale_factor * dpr, 1.0)
+            self.assertEqual(module.zoom_label.text(), '100%')
+            for value in (module.offset.x(), module.offset.y()):
+                self.assertAlmostEqual(value * dpr, round(value * dpr))
+            x, y = module.screen_to_img_float(*module.img_to_screen(40, 60))
+            self.assertAlmostEqual(x, 40)
+            self.assertAlmostEqual(y, 60)
+            for coordinate in range(100):
+                screen = module.img_to_screen(coordinate, coordinate)
+                self.assertEqual(module.screen_to_img(*screen), (coordinate, coordinate))
+            module.btn_reset_view.click()
+            self.assertTrue(module.auto_fit)
+        self.assertEqual(module.boxes, original_boxes)
+        self.assertFalse(module.is_modified)
+
+    def test_wheel_keeps_the_image_point_under_cursor(self):
+        self.make_dataset()
+        module = self.module
+        position = QPointF(34.25, 48.5)
+        anchor = module.screen_to_img_float(position.x(), position.y())
+        initial_scale = module.scale_factor
+
+        for angle in (120, -120):
+            event = SimpleNamespace(angleDelta=lambda: QPoint(0, angle), position=lambda: position)
+            module.on_wheel_event(event)
+            x, y = module.screen_to_img_float(position.x(), position.y())
+            self.assertAlmostEqual(x, anchor[0])
+            self.assertAlmostEqual(y, anchor[1])
+        self.assertAlmostEqual(module.scale_factor, initial_scale)
 
     def test_quoted_numeric_yaml_keys_keep_numeric_id_order(self):
         file = self.root / 'data.yaml'

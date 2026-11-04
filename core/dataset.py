@@ -19,19 +19,20 @@
 import random
 import math
 from pathlib import Path
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 
 import cv2
 import xml.etree.ElementTree as ET
 
-from PyQt6.QtCore import Qt, QTimer, QRectF, QSize, pyqtSignal
+from PyQt6.QtCore import (Qt, QEvent, QTimer, QRectF, QSize, QObject, QThread,
+                          QAbstractTableModel, QModelIndex, pyqtSignal, pyqtSlot)
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QLabel, QComboBox, QSpinBox, QPushButton,
+    QWidget, QLabel, QComboBox, QSpinBox, QPushButton,
     QGroupBox, QVBoxLayout, QHBoxLayout, QLineEdit, QCheckBox, QCompleter,
-    QTableWidget, QTableWidgetItem, QHeaderView,
+    QTableView, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QFileDialog, QMessageBox, QScrollArea,
-    QSplitter, QPlainTextEdit, QDialog,
+    QSplitter, QPlainTextEdit, QDialog, QFrame, QSizePolicy,
 )
 
 from .utils import (ZoomableImageLabel, set_variant, imread_unicode,
@@ -227,21 +228,32 @@ def read_objects(sample, class_names=None):
 # ---------------------------------------------------------------------------
 # 纯函数：扫描文件夹
 # ---------------------------------------------------------------------------
-def scan_folder(root, class_names=None, progress_cb=None):
+def scan_folder(root, class_names=None, progress_cb=None, should_cancel=None):
     """
     递归扫描数据集目录。
     返回 (samples, stats, class_stats)：
     - samples: [{img, label, fmt, n, classes(list), has_digit_name}]
     - stats  : {imgs, labeled, empty_label, unlabeled, xml, txt, objs, mean, classes, has_digit}
     - class_stats: 按首现顺序 [(name, 实例数, 图数)]
+    若提供 should_cancel 且请求取消，返回 None，丢弃未完成的结果。
     """
     samples = []
-    cls_map = OrderedDict()        # name -> {'objs':int, 'imgs':set}
+    cls_map = OrderedDict()        # name -> [实例数, 图数]
     stats = dict(imgs=0, labeled=0, empty_label=0, invalid_label=0, unlabeled=0,
                  xml=0, txt=0, objs=0, has_digit=False)
-    files = sorted(p for p in Path(root).rglob('*') if p.is_file() and p.suffix.lower() in IMG_EXTS)
+    if should_cancel and should_cancel():
+        return None
+    files = []
+    for path in Path(root).rglob('*'):
+        if should_cancel and should_cancel():
+            return None
+        if path.suffix.lower() in IMG_EXTS and path.is_file():
+            files.append(path)
+    files.sort()
     total = len(files)
     for idx, img_path in enumerate(files):
+        if should_cancel and should_cancel():
+            return None
         label, fmt = find_label_path(img_path)
         n = 0
         classes = []
@@ -271,18 +283,16 @@ def scan_folder(root, class_names=None, progress_cb=None):
                     label_error = str(exc)
                     stats['invalid_label'] += 1
         # 收集类别统计
-        uniq = []
+        unique_classes = list(dict.fromkeys(classes))
         for c in classes:
-            if c not in cls_map:
-                cls_map[c] = {'objs': 0, 'imgs': set()}
-                uniq.append(c)
-            cls_map[c]['objs'] += 1
-            cls_map[c]['imgs'].add(idx)
+            cls_map.setdefault(c, [0, 0])[0] += 1
+        for c in unique_classes:
+            cls_map[c][1] += 1
         if n == 0 and label is not None and not label_error:
             stats['empty_label'] += 1
         samples.append({
             'img': img_path, 'label': label, 'fmt': fmt,
-            'n': n, 'classes': list(dict.fromkeys(classes)), 'has_digit': digit,
+            'n': n, 'classes': unique_classes, 'has_digit': digit,
             'label_error': label_error,
         })
         stats['imgs'] += 1
@@ -295,26 +305,105 @@ def scan_folder(root, class_names=None, progress_cb=None):
         if progress_cb and (idx % 200 == 0 or idx == total - 1):
             progress_cb(idx + 1, total)
 
-    class_stats = [(name, v['objs'], len(v['imgs'])) for name, v in cls_map.items()]
+    class_stats = [(name, objs, imgs) for name, (objs, imgs) in cls_map.items()]
     stats['classes'] = len(class_stats)
     stats['mean'] = (stats['objs'] / stats['labeled']) if stats['labeled'] else 0.0
     return samples, stats, class_stats
+
+
+class _DatasetScanThread(QThread):
+    progress = pyqtSignal(int, int)
+
+    def __init__(self, root, class_names, parent):
+        super().__init__(parent)
+        self.root = root
+        self.class_names = tuple(class_names) if class_names is not None else None
+        self.result = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.result = scan_folder(self.root, self.class_names,
+                                      progress_cb=self.progress.emit,
+                                      should_cancel=self.isInterruptionRequested)
+        except Exception as exc:
+            self.error = str(exc)
+
+
+class _SampleTableModel(QAbstractTableModel):
+    HEADERS = ('文件名', '标注', '实例', '类别', '尺寸')
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.samples = []
+        self.rows = []
+
+    def set_samples(self, samples, rows):
+        self.beginResetModel()
+        self.samples, self.rows = samples, rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if (role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal
+                and 0 <= section < len(self.HEADERS)):
+            return self.HEADERS[section]
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        s = self.samples[self.rows[index.row()]]
+        col = index.column()
+        error = s.get('label_error')
+        if role == Qt.ItemDataRole.DisplayRole:
+            if col == 0:
+                return s['img'].name
+            if col == 1:
+                return '无效' if error else (s['fmt'] or '无').upper()
+            if col == 2:
+                return str(s['n'])
+            if col == 3:
+                classes = s['classes']
+                return (', '.join(classes[:4]) + ('…' if len(classes) > 4 else '')) or '—'
+            return s.get('size', '—')
+        if role == Qt.ItemDataRole.TextAlignmentRole and col in (1, 2, 4):
+            return Qt.AlignmentFlag.AlignCenter
+        if role == Qt.ItemDataRole.ForegroundRole and col == 1:
+            color = theme.WARN if error else {'xml': theme.OK, 'txt': theme.ACCENT}.get(s['fmt'], theme.TEXT_MUTE)
+            return QColor(color)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if col == 0:
+                return f"{s['img']}\n{error}" if error else str(s['img'])
+            if col == 1 and error:
+                return error
+            if col == 3 and s['classes']:
+                return ', '.join(s['classes'])
+            if col == 4:
+                return s.get('size')
+        return None
+
+    def set_image_size(self, row, width, height):
+        self.samples[self.rows[row]]['size'] = f'{width}×{height}'
+        index = self.index(row, 4)
+        self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole])
 
 
 # ---------------------------------------------------------------------------
 # GUI：类别分布条形图（自绘，无第三方图表依赖）
 # ---------------------------------------------------------------------------
 class ClassBarChart(QWidget):
-    """横向条形图：每行 = 类别名 + 实例数色条 + 计数。
-
-    - 高度随类别数自动扩展（由 set_data 设置），**不套滚动条**，全部类别一次列完。
-    - **色条按框数分级**（不是按类别名取色了）：≥1000 绿、500~1000 黄、<500 红。
-    - **点击整栏**发 ``clicked``（无参），由外部弹一张完整的「所有类别数量」表。
-    """
+    """只预览实例最多的类别，完整列表可由点击或按钮打开。"""
 
     ROW_H = 20        # 每行像素高
-    PAD_TOP = 8
-    PAD_BOT = 10
+    PAD_TOP = 4
+    PAD_BOT = 4
+    MAX_ROWS = 5
 
     # 框数分级阈值（按实例框数，不是图数）
     THRESH_GREEN = 1000
@@ -325,21 +414,17 @@ class ClassBarChart(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._data = []
-        self.setMinimumHeight(60)
-        self.setMinimumWidth(120)      # 没有它，放进 widgetResizable 的 QScrollArea 时宽度会塌成 0
+        self.setFixedHeight(48)
+        self.setMinimumWidth(120)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def sizeHint(self):
-        return QSize(240, max(60, self.height()))
+        return QSize(240, self.height())
 
     def set_data(self, data):
         """data: [(name, objs, imgs)]，按降序排列或保持传入顺序（调用方负责）"""
-        self._data = list(data)
-        if data:
-            new_h = self.PAD_TOP + self.PAD_BOT + len(data) * self.ROW_H
-            self.setFixedHeight(max(60, new_h))
-        else:
-            self.setFixedHeight(60)
+        self._data = list(data[:self.MAX_ROWS])
+        self.setFixedHeight(max(48, self.PAD_TOP + self.PAD_BOT + len(self._data) * self.ROW_H))
         self.update()
 
     @staticmethod
@@ -371,10 +456,11 @@ class ClassBarChart(QWidget):
 
             fm = QFontMetrics(p.font())
             row_h = self.ROW_H
-            name_w = 118
-            cnt_w = 92
+            name_w = min(118, max(40, int(w * 0.36)))
+            count_width = max(fm.horizontalAdvance(f"{objs} 框 · {imgs} 图") for _, objs, imgs in data)
+            cnt_w = min(count_width + 8, max(60, w // 2))
             bar_x0 = 10 + name_w
-            bar_w_max = max(20, w - 20 - name_w - cnt_w)
+            bar_w_max = max(4, w - 20 - name_w - cnt_w)
             y = self.PAD_TOP
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             for name, objs, imgs in data:
@@ -390,9 +476,10 @@ class ClassBarChart(QWidget):
                 p.drawRoundedRect(QRectF(bar_x0, y + row_h * 0.22, bw, row_h * 0.56), 3, 3)
                 # 计数
                 p.setPen(QColor(theme.TEXT_SUB))
+                count_text = fm.elidedText(f"{objs} 框 · {imgs} 图", Qt.TextElideMode.ElideRight, cnt_w - 2)
                 p.drawText(QRectF(bar_x0 + bar_w_max + 2, y, cnt_w - 2, row_h),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                           f"{objs} 框 · {imgs} 图")
+                           count_text)
                 y += row_h
         finally:
             p.end()
@@ -478,8 +565,9 @@ class DatasetPreviewLabel(ZoomableImageLabel):
 # ---------------------------------------------------------------------------
 # 主模块
 # ---------------------------------------------------------------------------
-class DatasetModule:
+class DatasetModule(QObject):
     def __init__(self, parent):
+        super().__init__(parent)
         self.parent = parent
         self.root = None                 # 数据集根目录 Path
         self.samples = []                # scan_folder 结果
@@ -492,15 +580,15 @@ class DatasetModule:
         self._filter_name = None         # 类别筛选
         self._pv_objs = []               # 当前预览图的标注框（供聚焦/淡化复用，避免重读大图）
         self._loading = False
+        self._scan_thread = None
+        self._scan_cancelled = False
 
     # ================= UI =================
     @staticmethod
     def _section_label(layout, text):
         """卡片内的小节标题（把子区块并进同一张卡片时用，少一层分组边框）"""
         lab = QLabel(text)
-        lab.setStyleSheet(
-            f"color:{theme.TEXT_SUB};font-size:{theme.FS_SMALL}px;font-weight:600;"
-            f"background:transparent;padding-top:8px;")
+        lab.setProperty('role', 'sectionTitle')
         layout.addWidget(lab)
         return lab
 
@@ -515,7 +603,6 @@ class DatasetModule:
 
         # ---------- 左控制栏 ----------
         left_pane = QWidget()
-        left_pane.setFixedWidth(330)
         left = QVBoxLayout(left_pane)
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(8)
@@ -523,7 +610,7 @@ class DatasetModule:
         # 1) 数据源
         g_src = QGroupBox("数据集来源")
         v = QVBoxLayout(g_src)
-        self.btn_open_folder = QPushButton("📂 打开数据集文件夹")
+        self.btn_open_folder = QPushButton("打开数据集文件夹")
         set_variant(self.btn_open_folder, "primary")
         self.btn_open_folder.clicked.connect(self.choose_folder)
         v.addWidget(self.btn_open_folder)
@@ -531,9 +618,9 @@ class DatasetModule:
         self.edit_root.setReadOnly(True)
         self.edit_root.setPlaceholderText("尚未选择文件夹")
         v.addWidget(self.edit_root)
-        self.btn_rescan = QPushButton("🔄 重新扫描")
+        self.btn_rescan = QPushButton("重新扫描")
         self.btn_rescan.setEnabled(False)
-        self.btn_rescan.clicked.connect(self._do_scan)
+        self.btn_rescan.clicked.connect(self._scan_or_cancel)
         v.addWidget(self.btn_rescan)
 
         # 类别名列表（可选）：原来单占一个分组框（只有一个按钮 + 一句说明），
@@ -543,16 +630,15 @@ class DatasetModule:
         self.edit_names = QLineEdit()
         self.edit_names.setReadOnly(True)
         self.edit_names.setPlaceholderText("未加载")
-        self.btn_names = QPushButton("…")
-        self.btn_names.setFixedWidth(34)
+        self.btn_names = QPushButton("加载")
         self.btn_names.setToolTip("加载类别名列表（.txt / data.yaml names），用于回译数字名")
         self.btn_names.clicked.connect(self.load_class_names)
         h.addWidget(self.edit_names, 1)
         h.addWidget(self.btn_names)
         v.addLayout(h)
-        note = QLabel("用于回译历史数字名 / 输出 data.yaml names；含 txt 或数字 xml 时必须加载")
+        note = QLabel("加载 TXT 或 YAML 类别表，将数字 ID 显示为类别名。")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color:{theme.TEXT_MUTE};font-size:{theme.FS_SMALL}px;background:transparent;")
+        note.setProperty('role', 'muted')
         v.addWidget(note)
         left.addWidget(g_src)
 
@@ -567,13 +653,14 @@ class DatasetModule:
         left.addWidget(g_sum)
 
         # 4) 类别筛选 / 抽样
-        g_filter = QGroupBox("按类别筛选")
+        g_filter = QGroupBox("筛选与抽样")
         v = QVBoxLayout(g_filter)
-        v.addWidget(QLabel("找出包含某个类别的全部图片："))
         self.filter_combo = QComboBox()
         self.filter_combo.setEditable(True)                       # 支持输入类别名搜索
         self.filter_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.filter_combo.lineEdit().setPlaceholderText("输入类别名搜索，或点开下拉选择")
+        self.filter_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.filter_combo.setMinimumContentsLength(10)
+        self.filter_combo.lineEdit().setPlaceholderText("搜索或选择类别")
         self.filter_combo.lineEdit().returnPressed.connect(self._on_filter_text)
         cp = self.filter_combo.completer()
         if cp is not None:
@@ -584,10 +671,11 @@ class DatasetModule:
         v.addWidget(self.filter_combo)
         self.filter_state_label = QLabel("")
         self.filter_state_label.setWordWrap(True)
-        self.filter_state_label.setStyleSheet(
-            f"color:{theme.ACCENT};font-size:{theme.FS_SMALL}px;background:transparent;")
+        self.filter_state_label.setProperty('role', 'status')
+        self.filter_state_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.filter_state_label.hide()
         v.addWidget(self.filter_state_label)
-        self.chk_focus = QCheckBox("🎯 自动居中放大到该类标注")
+        self.chk_focus = QCheckBox("自动聚焦筛选类别")
         self.chk_focus.setChecked(True)
         self.chk_focus.setToolTip("选中某类别后，预览会自动缩放并居中到该类别的标注框，\n"
                                   "这样在大图里也能看清小目标的标注情况")
@@ -596,8 +684,8 @@ class DatasetModule:
         hf = QHBoxLayout()
         hf.addWidget(QLabel("聚焦方式"))
         self.combo_focus_mode = QComboBox()
-        self.combo_focus_mode.addItem("全部实例（看整体）", "union")
-        self.combo_focus_mode.addItem("单个实例（看清细节）", "largest")
+        self.combo_focus_mode.addItem("全部实例", "union")
+        self.combo_focus_mode.addItem("最大实例", "largest")
         self.combo_focus_mode.setToolTip("一张图里有多个该类目标时：\n"
                                          "全部实例 = 缩放到能同时容纳它们（倍数偏小）\n"
                                          "单个实例 = 只对准最大的那个（放得更大、更清楚）")
@@ -609,90 +697,120 @@ class DatasetModule:
         self.chk_dim.toggled.connect(lambda _=False: self._rehighlight())
         v.addWidget(self.chk_dim)
 
-        v.addWidget(QLabel("随机抽样（在当前筛选结果内）："))
+        self._section_label(v, "随机抽样")
         h = QHBoxLayout()
-        h.addWidget(QLabel("抽"))
         self.spin_sample = QSpinBox()
         self.spin_sample.setRange(1, 10000)
         self.spin_sample.setValue(20)
-        self.btn_sample = QPushButton("抽 N 张")
+        self.spin_sample.setSuffix(" 张")
+        self.btn_sample = QPushButton("抽取样本")
+        self.btn_sample.setEnabled(False)
         self.btn_sample.clicked.connect(self._apply_sample)
         h.addWidget(self.spin_sample)
         h.addWidget(self.btn_sample, 1)
-        v.addLayout(h)
-        self.btn_clear_sample = QPushButton("× 重置抽样，显示全部")
+        self.btn_clear_sample = QPushButton("清除抽样")
         set_variant(self.btn_clear_sample, "ghost")
         self.btn_clear_sample.clicked.connect(self._clear_sample)
         self.btn_clear_sample.setEnabled(False)
-        v.addWidget(self.btn_clear_sample)
+        self.btn_clear_sample.hide()
+        v.addLayout(h)
         self.sample_state_label = QLabel("")
-        self.sample_state_label.setStyleSheet(
-            f"color:{theme.WARN};font-size:{theme.FS_SMALL}px;background:transparent;")
-        v.addWidget(self.sample_state_label)
+        self.sample_state_label.setProperty('role', 'muted')
+        self.sample_state_label.hide()
+        sample_footer = QHBoxLayout()
+        sample_footer.addWidget(self.sample_state_label, 1)
+        sample_footer.addWidget(self.btn_clear_sample)
+        v.addLayout(sample_footer)
         left.addWidget(g_filter)
         left.addStretch(1)
+        left_scroll = QScrollArea()
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFixedWidth(300)
+        left_scroll.setWidget(left_pane)
 
         # ---------- 中央区：分布图 + 表格 | 预览 ----------
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
         center_left = QWidget()
         cl = QVBoxLayout(center_left)
         cl.setContentsMargins(0, 0, 0, 0)
 
-        # 类别分布：高度随类别数自动撑开，一次列完所有类别，**不套滚动条**；
-        # 点击整个这一栏 -> 弹一张完整的「所有类别数量」表
-        g_chart = QGroupBox("类别实例分布（点击查看完整表）")
+        g_chart = QGroupBox("类别实例分布")
         cv_ = QVBoxLayout(g_chart)
         cv_.setContentsMargins(6, 4, 6, 6)
+        chart_header = QHBoxLayout()
+        self.chart_caption = QLabel("暂无类别")
+        self.chart_caption.setProperty('role', 'muted')
+        self.btn_all_classes = QPushButton("全部类别")
+        set_variant(self.btn_all_classes, 'ghost')
+        self.btn_all_classes.setEnabled(False)
+        self.btn_all_classes.clicked.connect(self._show_class_table)
+        chart_header.addWidget(self.chart_caption, 1)
+        chart_header.addWidget(self.btn_all_classes)
+        cv_.addLayout(chart_header)
         self.chart = ClassBarChart()
-        self.chart.setMinimumHeight(60)
-        # 点击整栏弹完整表（去掉行级点击/悬停，之前的 _on_class_clicked 已删）
         self.chart.clicked.connect(self._show_class_table)
         cv_.addWidget(self.chart)
         cl.addWidget(g_chart, 0)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["文件名", "标注", "实例", "类别", "尺寸"])
+        self.table = QTableView()
+        self._table_model = _SampleTableModel(self.table)
+        self.table.setModel(self._table_model)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.currentCellChanged.connect(self._on_row_changed)
+        rows = self.table.verticalHeader()
+        rows.setVisible(False)
+        rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        rows.setDefaultSectionSize(26)
+        columns = self.table.horizontalHeader()
+        columns.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        columns.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        columns.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 52), (2, 48), (4, 92)):
+            columns.resizeSection(col, width)
+        self.table.installEventFilter(self)
+        self.table.selectionModel().currentRowChanged.connect(self._on_row_changed)
         cl.addWidget(self.table, 1)
         splitter.addWidget(center_left)
 
         right_pane = QWidget()
         rl = QVBoxLayout(right_pane)
         rl.setContentsMargins(0, 0, 0, 0)
-        self.preview_name_label = QLabel("在左侧表格选择图片预览")
-        self.preview_name_label.setStyleSheet(
-            f"color:{theme.TEXT_SUB};font-size:{theme.FS}px;background:transparent;")
-        self.preview_name_label.setWordWrap(True)
-        rl.addWidget(self.preview_name_label)
+        self.preview_name_label = QLabel("选择图片预览")
+        self.preview_name_label.setProperty('role', 'sectionTitle')
+        self.preview_name_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(self.preview_name_label, 1)
+        self.preview_dimensions = QLabel()
+        self.preview_dimensions.setProperty('role', 'muted')
+        preview_header.addWidget(self.preview_dimensions)
+        rl.addLayout(preview_header)
 
         # 浏览 + 视角控制条
         nav = QHBoxLayout()
         nav.setSpacing(6)
-        self.btn_prev = QPushButton("◀ 上一张")
+        self.btn_prev = QPushButton("上一张")
         set_variant(self.btn_prev, "ghost")
         self.btn_prev.setToolTip("上一张（筛选结果内）")
         self.btn_prev.clicked.connect(lambda: self._goto(-1))
-        self.btn_next = QPushButton("下一张 ▶")
+        self.btn_next = QPushButton("下一张")
         set_variant(self.btn_next, "ghost")
         self.btn_next.setToolTip("下一张（筛选结果内）")
         self.btn_next.clicked.connect(lambda: self._goto(1))
         self.nav_label = QLabel("0 / 0")
         self.nav_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.nav_label.setStyleSheet(
-            f"color:{theme.TEXT_SUB};font-size:{theme.FS_SMALL}px;background:transparent;")
-        self.btn_refocus = QPushButton("🎯 聚焦")
+        self.nav_label.setProperty('role', 'muted')
+        self.btn_refocus = QPushButton("聚焦")
         self.btn_refocus.setToolTip("重新居中放大到当前筛选类别的标注框")
         self.btn_refocus.clicked.connect(self._refocus)
-        self.btn_fitview = QPushButton("⤢ 整图")
+        self.btn_fitview = QPushButton("整图")
         set_variant(self.btn_fitview, "ghost")
         self.btn_fitview.setToolTip("恢复整图适应窗口")
         self.btn_fitview.clicked.connect(self._fit_view)
@@ -713,20 +831,28 @@ class DatasetModule:
             lambda iw, ih: self.preview_frame.set_ratio(iw / max(1, ih)))
         rl.addWidget(self.preview_frame, 1)
         splitter.addWidget(right_pane)
-        splitter.setSizes([720, 560])
-        top_row.addWidget(left_pane)
+        splitter.setSizes([430, 600])
+        top_row.addWidget(left_scroll)
         top_row.addWidget(splitter, 1)
 
-        # 底部日志
+        footer = QHBoxLayout()
+        self.scan_status = QLabel("请选择数据集文件夹")
+        self.scan_status.setProperty('role', 'status')
+        self.scan_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        footer.addWidget(self.scan_status, 1)
+        log_button = QPushButton("查看日志")
+        set_variant(log_button, 'ghost')
+        log_button.setCheckable(True)
+        footer.addWidget(log_button)
+        outer.addLayout(footer)
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
         self.log_edit.setMaximumHeight(88)
-        self.log_edit.setStyleSheet(
-            f"QPlainTextEdit{{background:#fbfcfe;color:{theme.TEXT_SUB};"
-            f"font-size:{theme.FS_SMALL}px;border:1px solid {theme.BORDER};"
-            f"border-radius:{theme.R_CTRL}px;"
-            f"font-family:Consolas,'Microsoft YaHei';}}")
-        self.log_edit.setPlaceholderText("运行日志：扫描、导出进度与问题将显示在这里")
+        self.log_edit.setMaximumBlockCount(500)
+        self.log_edit.setPlaceholderText("扫描结果与标注问题")
+        self.log_edit.hide()
+        log_button.toggled.connect(self.log_edit.setVisible)
+        log_button.toggled.connect(lambda visible: log_button.setText("收起日志" if visible else "查看日志"))
         outer.addWidget(self.log_edit)
 
         # 预览防抖定时器（连续翻行不反复读大图）
@@ -734,9 +860,12 @@ class DatasetModule:
         self._pv_timer.setSingleShot(True)
         self._pv_timer.setInterval(180)
         self._pv_timer.timeout.connect(self._show_current)
+        self._update_nav_label()
 
     # ================= 数据集操作 =================
     def choose_folder(self):
+        if self._scan_thread is not None:
+            return
         folder = QFileDialog.getExistingDirectory(self.parent, "选择数据集文件夹（递归扫描）", ".")
         if folder:
             self.root = Path(folder)
@@ -746,6 +875,8 @@ class DatasetModule:
 
     def load_class_names(self):
         """从 data.yaml 或 classes.txt 加载类别名列表，加载后重扫以回译数字名"""
+        if self._scan_thread is not None:
+            return
         fname, _ = QFileDialog.getOpenFileName(
             self.parent, '选择类别名文件', '.', "类别文件 (*.yaml *.txt);;YAML (*.yaml);;文本 (*.txt)")
         if not fname:
@@ -770,40 +901,95 @@ class DatasetModule:
             self.class_names = names
             self.class_names_src = fname
             self.edit_names.setText(f"{Path(fname).name}（{len(names)} 类）")
-            self.log(f"已加载类别列表：{names}")
+            self.log(f"已加载类别表：{Path(fname).name}（{len(names)} 类）")
             if self.root is not None:
                 self._do_scan()  # 重新回译
         except Exception as e:
             QMessageBox.critical(self.parent, "错误", f"加载类别失败: {e}")
 
-    def _do_scan(self):
-        if self.root is None:
+    def _scan_or_cancel(self):
+        if self._scan_thread is None:
+            self._do_scan()
             return
-        self.log(f"扫描 {self.root} …")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            samples, stats, class_stats = scan_folder(
-                self.root, self.class_names,
-                progress_cb=lambda d, t: self.log(f"扫描中 {d}/{t}"))
-            self.samples = samples
-            self.stats = stats
-            self.class_stats = class_stats
-        finally:
-            QApplication.restoreOverrideCursor()
+        self._scan_cancelled = True
+        self._scan_thread.requestInterruption()
+        self.btn_rescan.setEnabled(False)
+        self.scan_status.setText("正在取消扫描…")
+
+    def _do_scan(self):
+        if self.root is None or self._scan_thread is not None:
+            return
+        worker = _DatasetScanThread(self.root, self.class_names, self)
+        self._scan_thread = worker
+        self._scan_cancelled = False
+        self._replace_results([], {}, [])
+        self.btn_open_folder.setEnabled(False)
+        self.btn_names.setEnabled(False)
+        self.btn_rescan.setText("取消扫描")
+        self.btn_rescan.setEnabled(True)
+        self.filter_combo.setEnabled(False)
+        self.scan_status.setText("正在查找图片和标注…")
+        self.summary_label.setText("扫描中…")
+        self.log(f"开始扫描：{self.root}")
+        worker.progress.connect(self._scan_progress)
+        worker.finished.connect(self._scan_finished)
+        worker.start()
+
+    @pyqtSlot(int, int)
+    def _scan_progress(self, done, total):
+        worker = self.sender()
+        if worker is not None and worker is self._scan_thread and not self._scan_cancelled:
+            self.scan_status.setText(f"正在扫描 {done:,} / {total:,} 张图片")
+
+    @pyqtSlot()
+    def _scan_finished(self):
+        worker = self.sender()
+        if worker is None or worker is not self._scan_thread:
+            return
+        self._scan_thread = None
+        self.btn_open_folder.setEnabled(True)
+        self.btn_names.setEnabled(True)
+        self.btn_rescan.setText("重新扫描")
+        self.btn_rescan.setEnabled(True)
+        self.filter_combo.setEnabled(True)
+        if self._scan_cancelled or (worker.result is None and worker.error is None):
+            self.scan_status.setText("扫描已取消")
+            self.summary_label.setText("扫描已取消，可重新扫描。")
+            self.log("扫描已取消")
+        elif worker.error is not None:
+            self.scan_status.setText("扫描失败，详情见日志")
+            self.summary_label.setText("无法完成扫描，请检查数据集目录。")
+            self.log(f"扫描失败：{worker.error}")
+        else:
+            samples, stats, class_stats = worker.result
+            self._replace_results(samples, stats, class_stats)
+            summary = f"扫描完成 · {stats['imgs']:,} 张图 · {stats['objs']:,} 个实例 · {stats['classes']:,} 类"
+            self.scan_status.setText(summary)
+            self.log(summary)
+            invalid = stats['invalid_label']
+            if invalid:
+                shown = 0
+                for sample in samples:
+                    if sample.get('label_error'):
+                        self.log(f"标注无效：{sample['label']}：{sample['label_error']}")
+                        shown += 1
+                        if shown >= min(20, invalid):
+                            break
+                if invalid > shown:
+                    self.log(f"另有 {invalid - shown:,} 个无效标注，悬停图片列表可查看详情。")
+        worker.deleteLater()
+
+    def _replace_results(self, samples, stats, class_stats):
+        self.samples, self.stats, self.class_stats = samples, stats, class_stats
         self._subset = None
-        self._filter_name = None
         self._pv_objs = []
         self._refresh_class_combo()
+        self._filter_name = self.filter_combo.currentData()
         self._update_filter_state()
-        self.btn_clear_sample.setEnabled(False)
-        self.sample_state_label.setText("")
+        self._update_sample_state()
         self._build_table()
         self._refresh_chart()
         self._refresh_summary()
-        self.log(f"完成：{stats['imgs']} 张图 / {stats['objs']} 实例 / {stats['classes']} 类")
-        for sample in samples:
-            if sample.get('label_error'):
-                self.log(f"标注无效：{sample['label']}：{sample['label_error']}")
 
     # ================= 统计 / 展示 =================
     def _refresh_class_combo(self):
@@ -832,6 +1018,7 @@ class DatasetModule:
         self._filter_name = self.filter_combo.currentData()
         self._subset = None
         self._update_filter_state()
+        self._update_sample_state()
         self._build_table()
 
     def _on_filter_text(self):
@@ -857,6 +1044,7 @@ class DatasetModule:
         self.filter_combo.setCurrentIndex(idx)
 
     def _update_filter_state(self):
+        self.filter_state_label.setVisible(bool(self._filter_name))
         if not self._filter_name:
             self.filter_state_label.setText("")
             return
@@ -909,21 +1097,23 @@ class DatasetModule:
 
     def _goto(self, step):
         """在（筛选后的）结果列表里上/下翻一张"""
-        n = self.table.rowCount()
+        n = self._table_model.rowCount()
         if n <= 0:
             return
-        r = self.table.currentRow()
+        r = self.table.currentIndex().row()
         r = 0 if r < 0 else r
         r = max(0, min(n - 1, r + step))
         self.table.selectRow(r)
-        item = self.table.item(r, 0)
-        if item is not None:
-            self.table.scrollToItem(item)
+        self.table.scrollTo(self._table_model.index(r, 0))
 
     def _update_nav_label(self):
-        n = self.table.rowCount()
-        r = self.table.currentRow()
+        n = self._table_model.rowCount()
+        r = self.table.currentIndex().row()
         self.nav_label.setText(f"{r + 1} / {n}" if (n and r >= 0) else f"0 / {n}")
+        self.btn_prev.setEnabled(r > 0)
+        self.btn_next.setEnabled(0 <= r < n - 1)
+        self.btn_fitview.setEnabled(r >= 0)
+        self.btn_refocus.setEnabled(r >= 0 and bool(self._filter_name))
 
     def _apply_sample(self):
         pool = []
@@ -937,16 +1127,23 @@ class DatasetModule:
         k = min(self.spin_sample.value(), len(pool))
         self._subset = set(random.sample(pool, k))
         self._build_table()
-        self.btn_clear_sample.setEnabled(True)
-        self.sample_state_label.setText(f"已随机抽样 {k} 张（重置后可回到全部）")
+        self._update_sample_state()
 
     def _clear_sample(self):
         self._subset = None
         self._build_table()
-        self.btn_clear_sample.setEnabled(False)
-        self.sample_state_label.setText("")
+        self._update_sample_state()
+
+    def _update_sample_state(self):
+        active = self._subset is not None
+        self.btn_clear_sample.setEnabled(active)
+        self.btn_clear_sample.setVisible(active)
+        self.sample_state_label.setVisible(active)
+        self.sample_state_label.setText(f"已抽样 {len(self._subset):,} 张" if active else "")
 
     def _vis_indexes(self):
+        if not self._filter_name and self._subset is None:
+            return range(len(self.samples))
         vis = []
         for i, s in enumerate(self.samples):
             if self._filter_name and self._filter_name not in s['classes']:
@@ -957,47 +1154,29 @@ class DatasetModule:
         return vis
 
     def _build_table(self):
+        self._pv_timer.stop()
         self._vis_rows = self._vis_indexes()
-        self.table.setRowCount(len(self._vis_rows))
-        for r, si in enumerate(self._vis_rows):
-            s = self.samples[si]
-            fname = QTableWidgetItem(s['img'].name)
-            if s.get('label_error'):
-                st = QTableWidgetItem("无效")
-                st.setForeground(QColor(theme.WARN))
-                st.setToolTip(s['label_error'])
-                fname.setToolTip(f"{s['img']}\n{s['label_error']}")
-            elif s['fmt'] == 'xml':
-                st = QTableWidgetItem("XML")
-                st.setForeground(QColor('#4caf50'))
-            elif s['fmt'] == 'txt':
-                st = QTableWidgetItem("TXT")
-                st.setForeground(QColor(theme.ACCENT))
-            else:
-                st = QTableWidgetItem("无")
-                st.setForeground(QColor('#888'))
-            st.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            n_it = QTableWidgetItem(str(s['n']))
-            n_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            cls_text = ",".join(s['classes'][:4]) + ("…" if len(s['classes']) > 4 else "") or "—"
-            dim = "—"
-            self.table.setItem(r, 0, fname)
-            self.table.setItem(r, 1, st)
-            self.table.setItem(r, 2, n_it)
-            self.table.setItem(r, 3, QTableWidgetItem(cls_text))
-            self.table.setItem(r, 4, QTableWidgetItem(dim))
+        self._table_model.set_samples(self.samples, self._vis_rows)
         if self._vis_rows:
             self.table.selectRow(0)
-            self._on_row_changed(0, 0, -1, -1)
         else:
-            self.preview_name_label.setText("当前筛选下没有图片")
+            self.preview_name_label.setText("没有可预览的图片")
+            self.preview_name_label.setToolTip("")
+            self.preview_dimensions.clear()
             self.preview_label.clear_image()
             self._pv_objs = []
+        self.btn_sample.setEnabled(bool(self.samples))
         self._update_nav_label()
 
     def _refresh_chart(self):
         top = sorted(self.class_stats, key=lambda x: x[1], reverse=True)
         self.chart.set_data(top)
+        count = len(top)
+        if count > self.chart.MAX_ROWS:
+            self.chart_caption.setText(f"前 {self.chart.MAX_ROWS} 类，共 {count:,} 类")
+        else:
+            self.chart_caption.setText(f"共 {count:,} 类" if count else "暂无类别")
+        self.btn_all_classes.setEnabled(bool(count))
 
     def _show_class_table(self):
         """点击「类别实例分布」栏：弹一张完整的「所有类别数量」表。
@@ -1061,31 +1240,39 @@ class DatasetModule:
             self.summary_label.setText("点击上方按钮选择一个数据集文件夹开始")
             return
         s = self.stats
-        html = (f"📷 图像 <b>{s['imgs']}</b>　🏷️ 已标注 <b>{s['labeled']}</b>"
+        html = (f"图片 <b>{s['imgs']}</b>　有标注文件 <b>{s['labeled']}</b>"
                 f"　<span style='color:{theme.WARN}'>空标 {s['empty_label']}</span>"
                 f"　<span style='color:{theme.TEXT_MUTE}'>无标 {s['unlabeled']}</span><br>"
-                f"📦 实例 <b>{s['objs']}</b>　平均 <b>{s['mean']:.2f}</b>/带标注图<br>"
-                f"🧩 类别 <b>{s['classes']}</b>　格式 XML {s['xml']} · TXT {s['txt']}")
+                f"实例 <b>{s['objs']}</b>　平均 <b>{s['mean']:.2f}</b>/带标注图<br>"
+                f"类别 <b>{s['classes']}</b>　XML {s['xml']} · TXT {s['txt']}")
         if s.get('invalid_label'):
             html += (f"<br><span style='color:{theme.WARN}'>⚠ 无效标注 {s['invalid_label']} 个"
                      "（未计入实例与空标，详情见日志）</span>")
         if s['has_digit']:
-            html += (f"<br><span style='color:{theme.WARN}'>⚠ 含未解析的数字名/纯 id 标注："
-                     "加载「类别名列表」后可回译为中文</span>")
+            html += (f"<br><span style='color:{theme.WARN}'>有未解析的数字类别。"
+                     "加载类别名列表后可显示名称。</span>")
         self.summary_label.setText(html)
 
     # ================= 预览 =================
-    def _on_row_changed(self, row, _c, _pr, _pc):
+
+    def eventFilter(self, watched, event):
+        if watched is self.table and event.type() == QEvent.Type.Resize:
+            # 窄表优先留给文件名和类别，尺寸仍显示在预览上方。
+            self.table.setColumnHidden(4, event.size().width() < 360)
+        return super().eventFilter(watched, event)
+    def _on_row_changed(self, current, _previous):
         self._update_nav_label()
-        if row >= 0:
+        if current.isValid():
             self._pv_timer.start()
 
     def _show_current(self):
-        row = self.table.currentRow()
+        row = self.table.currentIndex().row()
         if row < 0 or row >= len(self._vis_rows):
             return
         s = self.samples[self._vis_rows[row]]
-        self.preview_name_label.setText(f"{s['img']}")
+        self.preview_name_label.setText(s['img'].name)
+        self.preview_name_label.setToolTip(str(s['img']))
+        self.preview_dimensions.clear()
         img, objs = read_objects(s, self.class_names)
         if img is None:
             self.log(f"无法读取图片：{s['img']}")
@@ -1094,22 +1281,23 @@ class DatasetModule:
             self._pv_objs = []
             return
         # 尺寸回填
-        if row < self.table.rowCount():
-            h, w = img.shape[:2]
-            self.table.item(row, 4).setText(f"{w}×{h}")
+        h, w = img.shape[:2]
+        self._table_model.set_image_size(row, w, h)
+        self.preview_dimensions.setText(f"{w}×{h}")
         self._pv_objs = objs
         # reset_view=False：视角统一交给 _refocus() 决定（聚焦 or 整图适应）
         self.preview_label.set_image(img, reset_view=False)
         self.preview_label.set_objects(objs, highlight=self._highlight_name())
         self._refocus()
         if s.get('label_error'):
-            self.preview_name_label.setText(f"{s['img']}\n⚠ {s['label_error']}")
+            self.preview_name_label.setText(f"{s['img'].name} · 标注无效")
+            self.preview_name_label.setToolTip(f"{s['img']}\n{s['label_error']}")
             return
         # 在文件名旁标出本次聚焦的类别与框数，方便核对
         if self._filter_name:
             nb = len(self._target_boxes())
             self.preview_name_label.setText(
-                f"{s['img']}\n🎯 聚焦类别：{self._filter_name}（本图 {nb} 个框）")
+                f"{s['img'].name}\n{self._filter_name} · {nb} 个框")
 
     # ================= 工具 =================
     def log(self, text):
@@ -1118,6 +1306,12 @@ class DatasetModule:
         sb.setValue(sb.maximum())
 
     def stop(self):
-        """窗口关闭时调用：本模块无后台线程，保留空实现以与其它模块接口一致"""
-        pass
+        """关闭窗口前停止预览和扫描，等待当前读操作退出。"""
+        if hasattr(self, '_pv_timer'):
+            self._pv_timer.stop()
+        worker, self._scan_thread = self._scan_thread, None
+        if worker is not None:
+            worker.requestInterruption()
+            worker.wait()
+            worker.deleteLater()
 

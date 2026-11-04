@@ -8,11 +8,12 @@ from pathlib import Path
 from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QComboBox, QTableWidget, QTableWidgetItem,
                              QHeaderView, QAbstractItemView, QLabel, QMessageBox, QWidget,
-                             QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog)
-from PyQt6.QtCore import Qt, QPoint, QPointF, QRectF, QTimer
+                             QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog,
+                             QScrollArea, QFrame)
+from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer
 from PyQt6.QtGui import (QColor, QImage, QPixmap, QCursor, QPainter, QPen,
                          QPainterPath)
-from .utils import (cv_img_to_qt, imread_unicode, set_variant,
+from .utils import (cv_img_to_qt, imread_unicode, set_variant, draw_visible_pixmap,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
@@ -21,12 +22,10 @@ from .dataset import (read_txt_objects, read_txt_annotations, read_xml_objects,
 
 
 # 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
-STATUS_BROWSE = ("模式: 浏览 (W 绘制, 1~9 选候选类别, R 沿用选中框类别, A/D 翻页, "
-                 "双击框改类别, 点击框可移动/缩放手柄缩放, 右键拖拽, 滚轮缩放)")
+STATUS_BROWSE = "浏览模式"
 
-# 左栏宽度：图像框改成按图片比例锁尺寸后，框的宽度由高度决定，
-# 窗口再宽也不会让图变大 —— 多出来的宽度给左栏，候选类别/图像列表更好读。
-LEFT_COL_W = 430
+LEFT_COL_W = 350
+FIT_CACHE_MAX_PIXELS = 8_000_000
 
 # 类别名标签的画法（都是「类别本色」，区别只在怎么保证看得清）：
 #   'plain' 纯文字，无描边（默认）—— 最干净；浅色照片/亮色类别上对比度会弱一些
@@ -108,9 +107,11 @@ class AnnotationModule:
         
         # --- 优化3：缩放与平移参数 ---
         self.scale_factor = 1.0     # 当前缩放倍率
-        self.offset = QPoint(0, 0)  # 视图偏移量 (x, y)
-        self.last_mouse_pos = QPoint() # 上一次鼠标位置 (用于拖拽)
+        self.offset = QPointF()    # 逻辑像素；物理像素对齐时可能为小数
+        self.last_mouse_pos = QPointF()
         self.panning = False        # 是否正在平移
+        self._actual_pixels = False
+        self._view_dpr = None
 
         # 视图自适应：True 时控件尺寸一变（拖窗口 / 切到本 Tab 首次拿到真实尺寸）
         # 就重新按框大小适配；一旦用户手动缩放或平移就置 False，不再自动改视角。
@@ -153,14 +154,14 @@ class AnnotationModule:
         # --- 左侧控制面板 ---
         controls_layout = QVBoxLayout()
         controls_layout.setSpacing(10)
+        controls_layout.setContentsMargins(0, 0, 4, 0)
 
         # 1. 数据集配置
         dataset_group = QGroupBox("数据集配置")
         dataset_form = QFormLayout()
         self.dataset_dir_edit = QLineEdit()
         self.dataset_dir_edit.setPlaceholderText("选择数据集目录")
-        btn_dataset = QPushButton("...")
-        btn_dataset.setFixedWidth(40)
+        btn_dataset = QPushButton("浏览")
         btn_dataset.clicked.connect(self.select_dataset_dir)
         dataset_layout = QHBoxLayout()
         dataset_layout.addWidget(self.dataset_dir_edit)
@@ -168,20 +169,19 @@ class AnnotationModule:
 
         self.classes_file_edit = QLineEdit()
         self.classes_file_edit.setPlaceholderText("选择类别文件(.txt/.yaml)")
-        btn_classes = QPushButton("...")
-        btn_classes.setFixedWidth(40)
+        btn_classes = QPushButton("浏览")
         btn_classes.clicked.connect(self.select_classes_file)
         classes_layout = QHBoxLayout()
         classes_layout.addWidget(self.classes_file_edit)
         classes_layout.addWidget(btn_classes)
 
-        self.btn_load_dataset = QPushButton("📂 加载数据集")
+        self.btn_load_dataset = QPushButton("加载数据集")
         set_variant(self.btn_load_dataset, "primary")
         self.btn_load_dataset.clicked.connect(lambda _checked=False: self.load_dataset())
 
         # 标注格式开关：切换后按该格式重新扫描数据集，保存也写成对应格式
         self.format_combo = QComboBox()
-        self.format_combo.addItems(["📄 VOC XML（像素坐标）", "📝 YOLO TXT（归一化坐标）"])
+        self.format_combo.addItems(["VOC XML", "YOLO TXT"])
         self.format_combo.setToolTip(
             "切换标注格式：\n"
             "· VOC XML —— name 写类别名，bndbox 用像素坐标\n"
@@ -203,15 +203,6 @@ class AnnotationModule:
         # 2. 图像列表
         img_list_group = QGroupBox("图像列表")
         img_list_layout = QVBoxLayout()
-        # 「当前第几张 / 共多少张」，放在表头上方右对齐（只占一行约 16px）
-        self.img_count_label = QLabel("0 / 0")
-        self.img_count_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.img_count_label.setToolTip("当前第几张 / 数据集共多少张")
-        self.img_count_label.setTextFormat(Qt.TextFormat.RichText)
-        self.img_count_label.setStyleSheet(
-            f"font-size:{theme.FS_SMALL}px;background:transparent;")
-        img_list_layout.addWidget(self.img_count_label)
         self.image_list = QTableWidget()
         self.image_list.setColumnCount(3)
         self.image_list.setHorizontalHeaderLabels(["文件名", "已标注", "数量"])
@@ -229,7 +220,7 @@ class AnnotationModule:
 
         # 2.5 候选类别：本图已框的类别 + 数据集里最常出现的类别，点一下/按数字键就选好
         #     （测报灯数据一张图常是同一种虫子重复出现，这样省掉反复翻类别下拉的时间）
-        cand_group = QGroupBox("🎯 候选类别")
+        cand_group = QGroupBox("候选类别")
         cand_layout = QVBoxLayout()
         cand_layout.setSpacing(4)
 
@@ -275,6 +266,8 @@ class AnnotationModule:
 
         self.class_combo = QComboBox()
         self.class_combo.setEditable(True)
+        self.class_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.class_combo.setMinimumContentsLength(8)
         self.class_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.class_combo.lineEdit().setPlaceholderText("输入虫名快速定位…")
         self.class_combo.lineEdit().setClearButtonEnabled(True)
@@ -289,47 +282,44 @@ class AnnotationModule:
 
         tools_btn_layout = QHBoxLayout()
         tools_btn_layout.setSpacing(6)
-        self.btn_draw_box = QPushButton("📏 绘制框(W)")
+        self.btn_draw_box = QPushButton("绘制框")
+        self.btn_draw_box.setObjectName("annotation_draw")
         self.btn_draw_box.setToolTip("进入/退出绘制模式，快捷键：W\nA / D 切换上一张、下一张")
         self.btn_draw_box.setCheckable(True)   # 开关型：用默认带边框样式，选中态才明显
         self.btn_draw_box.clicked.connect(self.enable_draw_box)
-        self.btn_delete_box = QPushButton("🗑️ 删除框")
+        self.btn_delete_box = QPushButton("删除框")
+        self.btn_delete_box.setToolTip("删除选中框（Delete）")
         set_variant(self.btn_delete_box, "danger")
         self.btn_delete_box.clicked.connect(self.delete_selected_box)
-        self.btn_clear_all = QPushButton("🧹 清空所有")
+        self.btn_clear_all = QPushButton("清空框")
+        self.btn_clear_all.setToolTip("清空当前图片的所有框")
         set_variant(self.btn_clear_all, "danger")
         self.btn_clear_all.clicked.connect(self.clear_all_boxes)
-        tools_btn_layout.addWidget(self.btn_draw_box)
         tools_btn_layout.addWidget(self.btn_delete_box)
         tools_btn_layout.addWidget(self.btn_clear_all)
         annotate_tools_layout.addLayout(tools_btn_layout)
 
-        self.btn_save_annot = QPushButton("💾 保存标注 (Ctrl+S)")
+        self.btn_save_annot = QPushButton("保存标注")
+        self.btn_save_annot.setObjectName("annotation_save")
+        self.btn_save_annot.setToolTip("保存当前图片的标注（Ctrl+S）")
         set_variant(self.btn_save_annot, "primary")   # 标注过程中最高频的主操作
         self.btn_save_annot.setEnabled(False)
         self.btn_save_annot.clicked.connect(self.save_annotation)
         # 绑定快捷键
         self.btn_save_annot.setShortcut("Ctrl+S")
         
-        annotate_tools_layout.addWidget(self.btn_save_annot)
-        
-        # 添加复位视图按钮
-        self.btn_reset_view = QPushButton("🔄 复位视图")
-        set_variant(self.btn_reset_view, "ghost")
-        self.btn_reset_view.clicked.connect(self.reset_view_fit)
-        annotate_tools_layout.addWidget(self.btn_reset_view)
-
         # 十字辅助线开关（labelImg 风格，贯穿整幅图像，便于精准贴边）
-        self.btn_crosshair = QPushButton("✛ 十字辅助线 (C)")
+        self.btn_crosshair = QPushButton("十字线")
         set_variant(self.btn_crosshair, "ghost")
         self.btn_crosshair.setCheckable(True)
         self.btn_crosshair.setChecked(True)
+        self.btn_crosshair.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_crosshair.setToolTip(
             "开启后鼠标在图像上移动时显示贯穿整幅图像的十字辅助线（labelImg 风格），\n"
             "方便把框边精准对齐虫体边缘。快捷键：C"
         )
         self.btn_crosshair.toggled.connect(self.toggle_crosshair)
-        annotate_tools_layout.addWidget(self.btn_crosshair)
+        tools_btn_layout.addWidget(self.btn_crosshair)
 
         annotate_tools_group.setLayout(annotate_tools_layout)
 
@@ -345,8 +335,14 @@ class AnnotationModule:
             left_widget = QWidget()
             left_widget.setObjectName("annotate_left_widget")
             left_widget.setLayout(controls_layout)
-            left_widget.setFixedWidth(LEFT_COL_W)
-            layout.addWidget(left_widget)
+            left_scroll = QScrollArea()
+            left_scroll.setObjectName("annotate_left_scroll")
+            left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            left_scroll.setWidgetResizable(True)
+            left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            left_scroll.setFixedWidth(LEFT_COL_W)
+            left_scroll.setWidget(left_widget)
+            layout.addWidget(left_scroll)
         else:
              # 如果重复初始化，清空旧布局重建
             left_layout = left_widget.layout()
@@ -365,7 +361,7 @@ class AnnotationModule:
             annotate_layout.setObjectName("annotate_display_layout")
 
             # 图像显示 Label（画布保持深色视口：框线/十字线在它上面才够清楚）
-            self.annotate_image_label = QLabel("请加载数据集\n(滚轮缩放，右键拖拽)")
+            self.annotate_image_label = QLabel("请加载数据集")
             self.annotate_image_label.setObjectName("annotate_image_label")
             self.annotate_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.annotate_image_label.setStyleSheet(
@@ -402,27 +398,26 @@ class AnnotationModule:
 
             # 状态栏（浅色药丸：主色字 + 极淡底，不抢图像区的注意力）
             status_layout = QHBoxLayout()
+            status_layout.setObjectName("annotation_status_row")
             self.status_label = QLabel("就绪")
             self.status_label.setObjectName("annotate_status_label")
-            self.status_label.setStyleSheet(
-                f"color:{theme.ACCENT};font-weight:600;border:1px solid {theme.BORDER};"
-                f"border-radius:{theme.R_CTRL}px;padding:3px 10px;"
-                f"background-color:{theme.SURFACE};font-size:{theme.FS_SMALL}px;")
-            self.status_label.setContentsMargins(0, 5, 0, 5)  # 减少上下边距
-            status_layout.addWidget(self.status_label)
-            status_layout.addStretch()
+            self.status_label.setProperty("role", "status")
+            self.status_label.setWordWrap(True)
+            self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.status_label.setToolTip("W 绘制框，A / D 翻页，1～9 选择候选类别，R 沿用选中框类别。\n"
+                                         "滚轮缩放，右键拖动，双击框修改类别。")
+            status_layout.addWidget(self.status_label, 1)
             status_layout.setContentsMargins(0, 0, 0, 0)  # 移除布局边距
             
             # 将状态栏添加到布局并设置靠下对齐
             annotate_layout.addLayout(status_layout)
             annotate_layout.setAlignment(status_layout, Qt.AlignmentFlag.AlignBottom)
             
-            # 右侧显示区容器（背景透明，让画布自己带边框，避免双层描边）
+            # 右侧显示区容器。
             annotate_layout.setContentsMargins(5, 5, 5, 5)
             annotate_widget = QWidget()
             annotate_widget.setObjectName("annotate_widget")
             annotate_widget.setLayout(annotate_layout)
-            annotate_widget.setStyleSheet("background-color: transparent;")
             layout.addWidget(annotate_widget)
         else:
             # 查找并重置现有组件
@@ -460,10 +455,69 @@ class AnnotationModule:
                 self.annotate_image_label.resizeEvent = self.on_label_resize
                 self.annotate_image_label.showEvent = self.on_label_show
 
+        previous_toolbar = self.parent.findChild(QWidget, "annotation_view_toolbar")
+        if previous_toolbar is not None:
+            annotate_layout.removeWidget(previous_toolbar)
+            previous_toolbar.hide()
+            previous_toolbar.deleteLater()
+        annotate_layout.insertWidget(0, self._build_view_toolbar())
+        status_layout = self.parent.findChild(QHBoxLayout, "annotation_status_row")
+        for button in (self.btn_draw_box, self.btn_save_annot):
+            previous_button = self.parent.findChild(QPushButton, button.objectName())
+            if previous_button is not None:
+                status_layout.removeWidget(previous_button)
+                previous_button.hide()
+                previous_button.deleteLater()
+            status_layout.addWidget(button)
+        self._update_img_count()
+
         # 恢复上次的数据集目录 / 类别文件（延迟扫描，避免阻塞窗口首帧）
         self._restore_settings()
         # 首帧就把候选区的提示文案摆对（还没加载数据集时）
         self.refresh_candidates()
+
+    def _build_view_toolbar(self):
+        toolbar = QWidget()
+        toolbar.setObjectName("annotation_view_toolbar")
+        row = QHBoxLayout(toolbar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.btn_prev_image = QPushButton("上一张")
+        self.btn_next_image = QPushButton("下一张")
+        self.btn_prev_image.setToolTip("上一张（A 或左方向键）")
+        self.btn_next_image.setToolTip("下一张（D 或右方向键）")
+        self.btn_prev_image.clicked.connect(self.go_prev_image)
+        self.btn_next_image.clicked.connect(self.go_next_image)
+        self.img_count_label = QLabel("0 / 0")
+        self.img_count_label.setProperty("role", "muted")
+        self.img_count_label.setTextFormat(Qt.TextFormat.RichText)
+        self.img_count_label.setToolTip("当前图片 / 图片总数")
+
+        self.btn_reset_view = QPushButton("适应窗口")
+        self.btn_reset_view.setToolTip("整张图片适应当前画布")
+        self.btn_reset_view.setCheckable(True)
+        self.btn_reset_view.clicked.connect(self.reset_view_fit)
+        self.btn_actual_pixels = QPushButton("1:1")
+        self.btn_actual_pixels.setToolTip("原图 1 像素对应屏幕 1 个物理像素")
+        self.btn_actual_pixels.setCheckable(True)
+        self.btn_actual_pixels.clicked.connect(self.show_actual_pixels)
+        self.zoom_label = QLabel("—")
+        self.zoom_label.setProperty("role", "muted")
+        self.zoom_label.setMinimumWidth(46)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setToolTip("相对于原图的物理像素倍率，滚轮可缩放")
+
+        for button in (self.btn_prev_image, self.btn_next_image, self.btn_reset_view, self.btn_actual_pixels):
+            set_variant(button, "ghost")
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(self.btn_prev_image)
+        row.addWidget(self.img_count_label)
+        row.addWidget(self.btn_next_image)
+        row.addStretch()
+        row.addWidget(self.btn_reset_view)
+        row.addWidget(self.btn_actual_pixels)
+        row.addWidget(self.zoom_label)
+        return toolbar
 
     # ================= 参数持久化 =================
 
@@ -992,6 +1046,7 @@ class AnnotationModule:
         self.annotate_image_label.update() # 触发重绘
         self.annotate_image_label.setFocus()
         self._update_dataset_status()
+        self._update_img_count()
         self.save_settings()  # 记住当前数据集
 
         # 载入数据集后自动显示第一张图，避免「导入后图片区空白、必须手动点列表」。
@@ -1022,6 +1077,9 @@ class AnnotationModule:
         total = len(self.image_list_data)
         row = getattr(self, 'last_selected_row', -1)
         cur = row + 1 if 0 <= row < total else 0
+        self.btn_prev_image.setEnabled(row > 0)
+        self.btn_next_image.setEnabled(total > 0 and row < total - 1)
+        self._update_zoom_controls()
         if total:
             self.img_count_label.setText(
                 f'<span style="color:{theme.ACCENT};font-weight:600">{cur}</span>'
@@ -1199,6 +1257,7 @@ class AnnotationModule:
         # 初始视图复位
         self.reset_view_fit()
         self._update_img_count()   # 右上角「当前第几张 / 共多少张」
+        self.annotate_image_label.setFocus()
         self.save_settings()  # 记住当前编辑的图片
         return True
 
@@ -1207,6 +1266,7 @@ class AnnotationModule:
     def reset_view_fit(self):
         """重置视图以适应窗口（并回到「自适应」状态）"""
         self.auto_fit = True
+        self._actual_pixels = False
         if self.qt_pixmap is None: return
 
         label_w = self.annotate_image_label.width()
@@ -1223,9 +1283,59 @@ class AnnotationModule:
         # 居中偏移
         new_w = self.img_width * self.scale_factor
         new_h = self.img_height * self.scale_factor
-        self.offset = QPoint(int((label_w - new_w) / 2), int((label_h - new_h) / 2))
+        self.offset = QPointF((label_w - new_w) / 2, (label_h - new_h) / 2)
+        self._align_device_origin(self.annotate_image_label.devicePixelRatioF())
+        self._update_zoom_controls()
 
         self.annotate_image_label.update() # 触发 PaintEvent
+
+    def show_actual_pixels(self):
+        """以当前视图中心为锚点，让一个原图像素占一个屏幕物理像素。"""
+        if self.qt_pixmap is None:
+            return
+        self.auto_fit = False
+        self._actual_pixels = True
+        dpr = self.annotate_image_label.devicePixelRatioF()
+        self._zoom_at(1 / dpr, QRectF(self.annotate_image_label.rect()).center())
+        self._align_device_origin(dpr)
+        self._update_zoom_controls()
+        self.annotate_image_label.update()
+
+    def _zoom_at(self, scale, anchor):
+        self.offset = anchor - (anchor - self.offset) * (scale / self.scale_factor)
+        self.scale_factor = scale
+
+    def _align_device_origin(self, dpr):
+        """对齐物理像素网格，避免高 DPI 下亚像素位移再次插值。"""
+        self.offset = QPointF(round(self.offset.x() * dpr) / dpr,
+                              round(self.offset.y() * dpr) / dpr)
+
+    def _update_zoom_controls(self):
+        if not hasattr(self, 'zoom_label'):
+            return
+        available = self.qt_pixmap is not None
+        self.btn_draw_box.setEnabled(available and not self._label_load_error)
+        self.btn_reset_view.setEnabled(available)
+        self.btn_actual_pixels.setEnabled(available)
+        self.btn_reset_view.setChecked(available and self.auto_fit)
+        self.btn_actual_pixels.setChecked(available and self._actual_pixels)
+        if available:
+            percent = 100 * self.scale_factor * self.annotate_image_label.devicePixelRatioF()
+            text = f"{percent:.1f}%" if percent < 10 else f"{percent:.0f}%"
+        else:
+            text = "—"
+        if self.zoom_label.text() != text:
+            self.zoom_label.setText(text)
+
+    def _sync_view_dpr(self, dpr):
+        if dpr == self._view_dpr:
+            return
+        self._view_dpr = dpr
+        if self._actual_pixels:
+            self._zoom_at(1 / dpr, QRectF(self.annotate_image_label.rect()).center())
+        if self._actual_pixels or self.auto_fit:
+            self._align_device_origin(dpr)
+        self._update_zoom_controls()
 
     def refit_view_if_auto(self):
         """仍处于自适应状态时，按当前控件尺寸重新适配。
@@ -1247,10 +1357,12 @@ class AnnotationModule:
         # 把视图平移尺寸差的一半，让图像中心跟着框中心走。
         old = event.oldSize()
         if old.width() > 0 and old.height() > 0:
-            dx = (self.annotate_image_label.width() - old.width()) // 2
-            dy = (self.annotate_image_label.height() - old.height()) // 2
+            dx = (self.annotate_image_label.width() - old.width()) / 2
+            dy = (self.annotate_image_label.height() - old.height()) / 2
             if dx or dy:
-                self.offset = QPoint(self.offset.x() + dx, self.offset.y() + dy)
+                self.offset += QPointF(dx, dy)
+                if self._actual_pixels:
+                    self._align_device_origin(self.annotate_image_label.devicePixelRatioF())
                 self.annotate_image_label.update()
 
     def on_label_show(self, event):
@@ -1262,13 +1374,13 @@ class AnnotationModule:
         """图像坐标 -> 屏幕坐标"""
         sx = x * self.scale_factor + self.offset.x()
         sy = y * self.scale_factor + self.offset.y()
-        return int(sx), int(sy)
+        return sx, sy
 
     def screen_to_img(self, sx, sy):
         """屏幕坐标 -> 图像坐标"""
-        ix = (sx - self.offset.x()) / self.scale_factor
-        iy = (sy - self.offset.y()) / self.scale_factor
-        return int(ix), int(iy)
+        ix, iy = self.screen_to_img_float(sx, sy)
+        # 分数 DPI 下先消除整数边界的浮点尾差，再按原规则截断。
+        return int(round(ix, 9)), int(round(iy, 9))
 
     def screen_to_img_float(self, sx, sy):
         """屏幕坐标 -> 图像坐标（保留浮点精度，用于框的移动/缩放）"""
@@ -1400,18 +1512,22 @@ class AnnotationModule:
         
         if self.qt_pixmap is None:
             painter.setPen(Qt.GlobalColor.white)
-            painter.drawText(self.annotate_image_label.rect(), Qt.AlignmentFlag.AlignCenter, "请选择图像")
+            painter.drawText(self.annotate_image_label.rect(), Qt.AlignmentFlag.AlignCenter, "请加载数据集")
             return
 
-        # 2. 绘制图像 (应用缩放和平移)
-        # 目标矩形 (屏幕上的位置)
+        # 2. 适应窗口时缓存按物理像素缩放的整图；手动放大时只绘制可见原图区域。
+        dpr = self.annotate_image_label.devicePixelRatioF()
+        self._sync_view_dpr(dpr)
         target_rect = QRectF(
             self.offset.x(), self.offset.y(),
             self.img_width * self.scale_factor,
             self.img_height * self.scale_factor
         )
-        # 用预缩放缓存绘制：十字线跟随鼠标会触发高频重绘，避免每帧重采样原图
-        painter.drawPixmap(self.offset, self._scaled_pixmap())
+        fit_pixmap = self._fit_pixmap(dpr) if self.auto_fit else None
+        if fit_pixmap is None:
+            draw_visible_pixmap(painter, self.qt_pixmap, target_rect, QRectF(self.annotate_image_label.rect()))
+        else:
+            painter.drawPixmap(self.offset, fit_pixmap)
 
         # 3. 绘制已有的框
         #    · 颜色按类别区分（与「数据集管理」页共用 class_color，同一类在两页同色）
@@ -1437,7 +1553,7 @@ class AnnotationModule:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             # 选中框仅加粗一档，颜色仍保持类别色（选中另由八个手柄标示）
             painter.setPen(QPen(col, 2 if is_selected else 1))
-            painter.drawRect(x1, y1, w, h)
+            painter.drawRect(QRectF(x1, y1, w, h))
 
             # 类别名：颜色与框一致；'halo' 模式下加一圈深色描边（仍然是纯文字，没有底色），
             # 这样在浅色照片、亮色类别上也能看清
@@ -1462,17 +1578,19 @@ class AnnotationModule:
             
             x1, y1 = self.img_to_screen(self.current_box['x1'], self.current_box['y1'])
             x2, y2 = self.img_to_screen(self.current_box['x2'], self.current_box['y2'])
-            painter.drawRect(x1, y1, x2 - x1, y2 - y1)
+            painter.drawRect(QRectF(x1, y1, x2 - x1, y2 - y1))
 
         # 5. 十字辅助线（画在最上层，贯穿整幅可见图像）
         if self.crosshair_on and self.crosshair_screen is not None:
             self._paint_crosshair(painter, target_rect)
 
-    def _scaled_pixmap(self):
-        """按当前 scale_factor 预缩放的原图缓存（缩放倍率不变时直接复用）"""
-        w = max(1, int(round(self.img_width * self.scale_factor)))
-        h = max(1, int(round(self.img_height * self.scale_factor)))
-        key = (round(self.scale_factor, 6), w, h)
+    def _fit_pixmap(self, dpr):
+        """只缓存适应窗口的结果，按屏幕物理像素一次缩放。"""
+        w = max(1, round(self.img_width * self.scale_factor * dpr))
+        h = max(1, round(self.img_height * self.scale_factor * dpr))
+        if w * h > FIT_CACHE_MAX_PIXELS:
+            return None
+        key = (w, h, dpr)
         if (self._scaled_pix is None or self._scaled_key != key
                 or self._scaled_src is not self.qt_pixmap):
             self._scaled_pix = self.qt_pixmap.scaled(
@@ -1480,6 +1598,10 @@ class AnnotationModule:
                 Qt.AspectRatioMode.IgnoreAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+            if self._scaled_pix.isNull():
+                self._scaled_pix = None
+                return None
+            self._scaled_pix.setDevicePixelRatio(dpr)
             self._scaled_key = key
             self._scaled_src = self.qt_pixmap
         return self._scaled_pix
@@ -1513,28 +1635,12 @@ class AnnotationModule:
 
         angle = event.angleDelta().y()
         if angle == 0: return
-        self.auto_fit = False   # 用户手动缩放过 -> 退出自适应
-        zoom_in = angle > 0
-        
-        old_scale = self.scale_factor
-        zoom_rate = 1.1 if zoom_in else 0.9
-        self.scale_factor *= zoom_rate
-        
-        # 限制缩放范围
-        self.scale_factor = max(0.01, min(self.scale_factor, 50.0))
-        
-        # 以鼠标为中心缩放
-        mouse_pos = event.position()
-        
-        # 原理: (mouse - offset_old) / scale_old = img_point = (mouse - offset_new) / scale_new
-        # offset_new = mouse - img_point * scale_new
-        
-        vec_x = mouse_pos.x() - self.offset.x()
-        vec_y = mouse_pos.y() - self.offset.y()
-        
-        self.offset.setX(int(mouse_pos.x() - vec_x * (self.scale_factor / old_scale)))
-        self.offset.setY(int(mouse_pos.y() - vec_y * (self.scale_factor / old_scale)))
-        
+        self.auto_fit = False
+        self._actual_pixels = False
+        zoom_rate = 1.1 ** (angle / 120)
+        scale = max(0.01, min(self.scale_factor * zoom_rate, 50.0))
+        self._zoom_at(scale, event.position())
+        self._update_zoom_controls()
         self.annotate_image_label.update()
 
     def on_mouse_press(self, event):
@@ -1547,7 +1653,8 @@ class AnnotationModule:
         if event.button() == Qt.MouseButton.RightButton or event.button() == Qt.MouseButton.MiddleButton:
             self.panning = True
             self.auto_fit = False   # 用户手动平移 -> 退出自适应
-            self.last_mouse_pos = event.position().toPoint()
+            self.last_mouse_pos = event.position()
+            self._update_zoom_controls()
             self.annotate_image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
@@ -1586,7 +1693,7 @@ class AnnotationModule:
                     self.selected_box_index = -1
                     self.annotate_image_label.update()
                 self.panning = True
-                self.last_mouse_pos = event.position().toPoint()
+                self.last_mouse_pos = event.position()
                 self.annotate_image_label.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def on_mouse_move(self, event):
@@ -1598,11 +1705,14 @@ class AnnotationModule:
             self.annotate_image_label.update()
 
         if self.panning:
-            delta = event.position().toPoint() - self.last_mouse_pos
+            delta = event.position() - self.last_mouse_pos
             self.offset += delta
-            self.last_mouse_pos = event.position().toPoint()
+            self.last_mouse_pos = event.position()
             if not delta.isNull():
                 self.auto_fit = False   # 真的拖动了才算用户接管视角（点空白取消选中不算）
+                if self._actual_pixels:
+                    self._align_device_origin(self.annotate_image_label.devicePixelRatioF())
+                self._update_zoom_controls()
             self.annotate_image_label.update()
             return
 
@@ -1899,12 +2009,13 @@ class AnnotationModule:
             return
         self.drawing = checked
         if checked:
+            self.annotate_image_label.setFocus()
             # 进入绘制模式时取消当前框选中，避免手柄干扰
             if self.selected_box_index != -1:
                 self.selected_box_index = -1
                 self.annotate_image_label.update()
             self.annotate_image_label.setCursor(Qt.CursorShape.CrossCursor)
-            self.status_label.setText("模式: 绘制中 (按住左键拖动，再按 W 退出)")
+            self.status_label.setText("绘制模式 · 按住左键拖动")
         else:
             self.annotate_image_label.setCursor(Qt.CursorShape.ArrowCursor)
             self.status_label.setText(STATUS_BROWSE)

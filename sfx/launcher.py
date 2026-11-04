@@ -41,6 +41,7 @@ PyInstaller 单文件 exe 每次启动都要把内置运行环境（约 890 MB /
     --sfx-reset    → 强制重新解压
     其它参数       → 原样透传给主程序
 """
+import errno
 import io
 import os
 import struct
@@ -48,6 +49,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 MAGIC = b'YOLOBOX!'
@@ -184,9 +186,13 @@ class _Slice(io.RawIOBase):
         return len(data)
 
 
+@contextmanager
 def open_payload(exe, offset, length):
-    return zipfile.ZipFile(io.BufferedReader(_Slice(open(exe, 'rb'), offset, length),
-                                             1 << 20))
+    # ZipFile 不会关闭调用者传入的流，须分别管理外层文件和切片流。
+    with open(exe, 'rb') as source:
+        with io.BufferedReader(_Slice(source, offset, length), 1 << 20) as stream:
+            with zipfile.ZipFile(stream) as archive:
+                yield archive
 
 
 # ---------------------------------------------------------------------------
@@ -265,71 +271,98 @@ def is_ready(target, version):
 def extract(target, exe, offset, length, version):
     """覆盖式解压到 target。已有文件直接覆盖，不做删除，保留 config/ 与用户模型。"""
     target.mkdir(parents=True, exist_ok=True)
-    zf = open_payload(exe, offset, length)
+    # 必须在持有解压锁时调用；覆盖任何文件前先取消就绪状态。
+    (target / MARKER).unlink(missing_ok=True)
     win = ProgressWindow()
     t0 = time.time()
     try:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        total = sum(i.file_size for i in infos) or 1
-        done = 0
-        last = 0.0
-        for info in infos:
-            dest = target / info.filename
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, open(dest, 'wb') as dst:
-                while True:
-                    chunk = src.read(CHUNK)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-                    done += len(chunk)
-                    now = time.time()
-                    if now - last > 0.08:          # 限流，别让 UI 拖慢解压
-                        last = now
-                        frac = done / total
-                        win.set(frac, f'{int(frac * 100)}%   '
-                                      f'{done / 1048576:.0f} / {total / 1048576:.0f} MB'
-                                      f'   {now - t0:.0f}s')
+        with open_payload(exe, offset, length) as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            total = sum(i.file_size for i in infos) or 1
+            done = 0
+            last = 0.0
+            for info in infos:
+                dest = target / info.filename
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, open(dest, 'wb') as dst:
+                    while True:
+                        chunk = src.read(CHUNK)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        done += len(chunk)
+                        now = time.time()
+                        if now - last > 0.08:          # 限流，别让 UI 拖慢解压
+                            last = now
+                            frac = done / total
+                            win.set(frac, f'{int(frac * 100)}%   '
+                                          f'{done / 1048576:.0f} / {total / 1048576:.0f} MB'
+                                          f'   {now - t0:.0f}s')
         # 主程序必须存在，否则算失败
         if not (target / APP_EXE).is_file():
             raise RuntimeError(f'解压后未找到 {APP_EXE}')
         (target / MARKER).write_text(version, encoding='utf-8')
         win.set(1.0, f'100%   完成（{time.time() - t0:.0f}s）')
     finally:
-        try:
-            zf.close()
-        except Exception:
-            pass
         win.close()
 
 
+class _ExtractionLock:
+    """持有 OS 文件锁；即使进程被强杀，系统也会释放锁。"""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
 def acquire_lock():
-    """防止两份实例同时解压。返回 lock 路径；拿不到返回 None。"""
-    lock = vault_dir() / 'extract.lock'
+    """尝试取得解压锁，忙时返回 None，其余 I/O 错误直接报告。
+
+    锁文件始终保留，不能在释放时删除：删除再创建会让不同进程锁住
+    不同文件。文件里的 PID 仅供诊断，互斥和崩溃恢复由操作系统保证。
+    """
+    vault_dir().mkdir(parents=True, exist_ok=True)
+    fd = os.open(vault_dir() / 'extract.lock', os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        vault_dir().mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EAGAIN):
+                os.close(fd)
+                return None
+            raise
+        pid = f'{os.getpid()}\n'.encode('ascii')
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, pid)
+        os.ftruncate(fd, len(pid))
+        return _ExtractionLock(fd)
+    except BaseException:
         os.close(fd)
-        return lock
-    except FileExistsError:
-        return None
-    except Exception as e:
-        log(f'创建锁失败（忽略）: {e}')
-        return None
+        raise
 
 
-def wait_for_ready(target, version, timeout=600):
-    """另一个实例正在解压时等它做完"""
+def wait_for_lock(timeout=600):
+    """等待正在解压的实例释放锁；持有者退出后也可继续恢复。"""
     win = ProgressWindow('另一个实例正在解压',
                          '请稍候，解压完成后会自动打开程序。')
-    t0 = time.time()
+    deadline = time.monotonic() + timeout
     try:
-        while time.time() - t0 < timeout:
-            if is_ready(target, version):
-                return True
+        while time.monotonic() < deadline:
+            lock = acquire_lock()
+            if lock is not None:
+                return lock
+            win.set(0, '等待另一个实例完成解压…')
             time.sleep(0.5)
-        return False
+        return None
     finally:
         win.close()
 
@@ -354,61 +387,57 @@ def main():
         return 0
 
     force = '--sfx-reset' in args
-    if force:
-        try:
-            (target / MARKER).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    if not is_ready(target, version):
+    try:
         lock = acquire_lock()
         if lock is None:
             log('另一个实例已在解压，等待其完成 ...')
-            if not wait_for_ready(target, version):
+            lock = wait_for_lock()
+            if lock is None:
                 fatal('YOLO 工作台',
                       '等待另一个实例解压超时。请关闭所有窗口后重试。')
-        else:
+    except OSError as e:
+        fatal('YOLO 工作台 — 无法锁定缓存', f'{e}\n\n目标目录：{target}')
+
+    try:
+        # 缓存检查和 reset 都在锁内进行，不能破坏另一个实例的解压状态。
+        if force or not is_ready(target, version):
+            log(f'解压载荷 {length / 1048576:.0f} MB → {target} '
+                f'(version={version})')
+            t0 = time.time()
             try:
-                # 拿锁前可能判过 is_ready，这里必须复查：等锁这段时间里
-                # 另一个实例可能已经解压完成，否则会白解压一遍
-                if is_ready(target, version):
-                    log('另一个实例已完成解压，跳过')
-                else:
-                    log(f'解压载荷 {length / 1048576:.0f} MB → {target} '
-                        f'(version={version})')
-                    t0 = time.time()
-                    try:
-                        extract(target, exe, offset, length, version)
-                    except Exception as e:
-                        try:
-                            (target / MARKER).unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                        fatal('YOLO 工作台 — 解压失败',
-                              f'{type(e).__name__}: {e}\n\n'
-                              f'目标目录：{target}\n\n'
-                              '请确认磁盘空间充足、且程序未在运行，然后重试。')
-                    log(f'解压完成，用时 {time.time() - t0:.1f}s')
-            finally:
+                extract(target, exe, offset, length, version)
+            except Exception as e:
                 try:
-                    lock.unlink(missing_ok=True)
+                    (target / MARKER).unlink(missing_ok=True)
                 except Exception:
                     pass
+                fatal('YOLO 工作台 — 解压失败',
+                      f'{type(e).__name__}: {e}\n\n'
+                      f'目标目录：{target}\n\n'
+                      '请确认磁盘空间充足、且程序未在运行，然后重试。')
+            log(f'解压完成，用时 {time.time() - t0:.1f}s')
 
-    if '--sfx-extract' in args:
-        return 0
+        if '--sfx-extract' in args:
+            return 0
 
-    app = target / APP_EXE
-    if not app.is_file():
-        fatal('YOLO 工作台', f'启动文件缺失：{app}\n\n请用 --sfx-reset 重新解压。')
+        app = target / APP_EXE
+        if not app.is_file():
+            fatal('YOLO 工作台', f'启动文件缺失：{app}\n\n请用 --sfx-reset 重新解压。')
 
-    log(f'启动 {app}  args={args}')
+        # 创建主进程前持续持锁，避免 reset 在检查与启动之间覆盖缓存。
+        log(f'启动 {app}  args={args}')
+        if args:
+            process = subprocess.Popen([str(app)] + args, cwd=str(target))
+        else:
+            subprocess.Popen([str(app)], cwd=str(target),
+                             creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                             close_fds=True)
+    finally:
+        lock.release()
+
     if args:
-        # 带参数（如 --selftest out.txt）时前台运行并透传退出码
-        return subprocess.call([str(app)] + args, cwd=str(target))
-    subprocess.Popen([str(app)], cwd=str(target),
-                     creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-                     close_fds=True)
+        # 仅等待主进程退出，不占用解压锁；--selftest 等参数透传退出码。
+        return process.wait()
     return 0
 
 

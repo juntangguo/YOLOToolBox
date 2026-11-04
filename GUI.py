@@ -97,9 +97,15 @@ class YoloSystem(QMainWindow):
 
     def closeEvent(self, event):
         """关闭窗口时的处理"""
+        # 先处理编辑成果；取消或保存失败时保留整个窗口及其运行状态。
+        if (self.annotation_module is not None
+                and not self.annotation_module.check_unsaved_changes()):
+            event.ignore()
+            return
+
         # 停止检测线程
         if hasattr(self.detection_module, 'stop_detection'):
-            self.detection_module.stop_detection()
+            self.detection_module.stop_detection(closing=True)
         
         # 停止数据集管理线程
         if hasattr(self.dataset_module, 'stop'):
@@ -139,6 +145,8 @@ def run_selftest(out_file):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     lines = []
     code = 0
+    window = None
+    original_stdout, original_stderr = sys.stdout, sys.stderr
     try:
         from core.settings import APP_DIR, CONFIG_DIR, app_resource
         lines.append(f"frozen       = {getattr(sys, 'frozen', False)}")
@@ -153,7 +161,7 @@ def run_selftest(out_file):
         import cv2
         lines.append(f"opencv       = {cv2.__version__}")
 
-        app = QApplication(sys.argv)
+        app = QApplication.instance() or QApplication(sys.argv)
         window = YoloSystem()
         lines.append(f"tabs         = {window.tabs.count()}")
         lines.append(f"model_path   = {window.detection_module.model_path}")
@@ -170,16 +178,25 @@ def run_selftest(out_file):
             lines.append(f"inference    = OK, out={tuple(drawn.shape)}, "
                          f"boxes={len(res[0].boxes)}")
         else:
-            lines.append("inference    = SKIPPED (模型未加载)")
-        lines.append("SELFTEST OK")
+            lines.append("inference    = FAILED (模型未加载)")
+            raise RuntimeError("模型未加载，无法执行推理自检")
     except Exception:
         code = 1
-        lines.append("SELFTEST FAILED")
         lines.append(traceback.format_exc())
+    finally:
+        try:
+            if window is not None:
+                window.close()
+        except Exception:
+            code = 1
+            lines.append(traceback.format_exc())
+        sys.stdout, sys.stderr = original_stdout, original_stderr
+    lines.append("SELFTEST OK" if code == 0 else "SELFTEST FAILED")
     try:
         Path(out_file).write_text("\n".join(lines), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[selftest] 无法写入报告 {out_file}: {e}", file=sys.stderr)
+        return 1
     return code
 
 

@@ -1,6 +1,9 @@
 import cv2
 import numpy as np
 import xml.etree.ElementTree as ET
+import os
+import tempfile
+import math
 from pathlib import Path
 from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QComboBox, QTableWidget, QTableWidgetItem,
@@ -13,7 +16,8 @@ from .utils import (cv_img_to_qt, imread_unicode, set_variant,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
-from .dataset import read_txt_objects, class_color
+from .dataset import (read_txt_objects, read_txt_annotations, read_xml_objects,
+                      LabelFormatError, class_color)
 
 
 # 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
@@ -58,6 +62,24 @@ def _chip_qss(kind, active):
             f"border-color:{theme.ACCENT};}}")
 
 
+def _atomic_write_text(path, text):
+    """同目录写临时文件后替换，写入失败时保留原标注。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix=f'.{path.name}.', suffix='.tmp', delete=False) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 
 class AnnotationModule:
     def __init__(self, parent):
@@ -69,6 +91,9 @@ class AnnotationModule:
         self.current_image_path = None
         self.image_list_data = []
         self.classes = []
+        self._loaded_dataset_dir = ""
+        self._loaded_classes_file = ""
+        self._label_load_error = None
 
         # --- 标注格式开关 ---
         # 'xml' = VOC XML（像素坐标，name 写类别名）
@@ -152,7 +177,7 @@ class AnnotationModule:
 
         self.btn_load_dataset = QPushButton("📂 加载数据集")
         set_variant(self.btn_load_dataset, "primary")
-        self.btn_load_dataset.clicked.connect(self.load_dataset)
+        self.btn_load_dataset.clicked.connect(lambda _checked=False: self.load_dataset())
 
         # 标注格式开关：切换后按该格式重新扫描数据集，保存也写成对应格式
         self.format_combo = QComboBox()
@@ -476,7 +501,6 @@ class AnnotationModule:
         if ds:
             self.dataset_dir_edit.setText(ds)
         if cf and Path(cf).exists():
-            self.classes_file_edit.setText(cf)
             self.load_classes(cf)
 
         # 延迟到事件循环启动后再扫描数据集目录，避免拖慢启动
@@ -488,7 +512,8 @@ class AnnotationModule:
         # 必须先取值：load_dataset() 会把 current_image_path 归零并回写配置
         last = get_section("annotation").get("last_image")
         try:
-            self.load_dataset(select_first=False)
+            if not self.load_dataset(select_first=False):
+                return
         except Exception as e:
             print(f"[settings] 恢复数据集失败: {e}")
             return
@@ -551,69 +576,132 @@ class AnnotationModule:
             self.format_combo.blockSignals(False)
             return
 
+        previous_format = self.annot_format
         self.annot_format = fmt
-        self._update_format_hint()
-        set_section("annotation", {"annot_format": fmt})
-
-        if self.dataset_dir_edit.text():
-            self.load_dataset()   # 按新格式重新扫描并刷新列表
+        if self.dataset_dir_edit.text() or self._loaded_dataset_dir:
+            if not self.dataset_dir_edit.text():
+                self.dataset_dir_edit.setText(self._loaded_dataset_dir)
+            if not self.load_dataset(check_unsaved=False):
+                self.annot_format = previous_format
+                self.format_combo.blockSignals(True)
+                self.format_combo.setCurrentIndex(0 if previous_format == 'xml' else 1)
+                self.format_combo.blockSignals(False)
+                return
         else:
             name = "YOLO TXT" if fmt == 'txt' else "VOC XML"
             self.status_label.setText(f"已切换到 {name} 模式")
+        self._update_format_hint()
+        set_section("annotation", {"annot_format": fmt})
 
     # ================= 辅助逻辑 =================
 
 
     def select_dataset_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self.parent, "选择数据集目录")
-        if dir_path:
-            self.dataset_dir_edit.setText(dir_path)
-            # 自动寻找 yaml
-            import yaml
-            dataset_path = Path(dir_path)
-            yaml_files = list(dataset_path.rglob("*.yaml")) + list(dataset_path.rglob("*.yml"))
-            for yf in yaml_files:
-                try:
-                    with open(yf, 'r', encoding='utf-8') as f:
-                        data = yaml.safe_load(f)
-                        if 'names' in data:
-                            self.classes_file_edit.setText(str(yf))
-                            self.load_classes(str(yf))
-                            break
-                except: continue
+        if not dir_path or not self.check_unsaved_changes():
+            return False
+        # 确认离开后才替换路径或类别表，保存始终使用旧类别映射。
+        original = self._config_snapshot()
+        self.dataset_dir_edit.setText(dir_path)
+        dataset_path = Path(dir_path)
+        try:
+            yaml_files = sorted(list(dataset_path.rglob("*.yaml")) + list(dataset_path.rglob("*.yml")))
+        except OSError as exc:
+            self._restore_config_snapshot(original)
+            QMessageBox.warning(self.parent, "无法加载", f"无法扫描数据集: {exc}")
+            return False
+        for yf in yaml_files:
+            try:
+                names = self._read_classes(yf)
+            except (OSError, ValueError):
+                continue
+            self._apply_classes(names, str(yf))
+            break
+        if not self.load_dataset(check_unsaved=False):
+            self._restore_config_snapshot(original)
+            return False
+        return True
 
     def select_classes_file(self):
         fname, _ = QFileDialog.getOpenFileName(self.parent, "选择类别文件", ".", "配置文件 (*.txt *.yaml *.yml)")
         if fname:
-            self.classes_file_edit.setText(fname)
-            self.load_classes(fname)
+            return self.load_classes(fname)
+        return False
+
+    @staticmethod
+    def _read_classes(file_path):
+        file_path = Path(file_path)
+        if file_path.suffix.lower() in ('.yaml', '.yml'):
+            import yaml
+            try:
+                data = yaml.safe_load(file_path.read_text(encoding='utf-8-sig'))
+            except yaml.YAMLError as exc:
+                raise ValueError(f"类别 YAML 无法解析: {exc}") from exc
+            names = data.get('names') if isinstance(data, dict) else None
+            if isinstance(names, dict):
+                try:
+                    indexed = {int(k): str(v) for k, v in names.items()}
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("names 的键必须是从 0 开始的连续整数") from exc
+                if len(indexed) != len(names) or sorted(indexed) != list(range(len(indexed))):
+                    raise ValueError("names 的键必须是从 0 开始的连续整数")
+                names = [indexed[k] for k in range(len(indexed))]
+            elif isinstance(names, list):
+                names = [str(n) for n in names]
+            else:
+                raise ValueError("类别 YAML 必须包含 names 列表或字典")
+        else:
+            names = [line.strip() for line in file_path.read_text(encoding='utf-8-sig').splitlines()
+                     if line.strip()]
+        names = [name.strip() for name in names]
+        if not names or any(not name for name in names) or len(set(names)) != len(names):
+            raise ValueError("类别表不能为空，类别名必须非空且不能重复")
+        return names
+
+    def _apply_classes(self, names, file_path):
+        self.classes = names
+        self._loaded_classes_file = str(file_path)
+        self.classes_file_edit.setText(str(file_path))
+        self.class_combo.clear()
+        self.class_combo.addItems(self.classes)
+        self.status_label.setText(f"已加载 {len(self.classes)} 个类别")
+
+    def _config_snapshot(self):
+        return (self.dataset_dir_edit.text(), self.classes[:], self._loaded_classes_file,
+                self.classes_file_edit.text(), self.class_combo.currentIndex(), self.status_label.text())
+
+    def _restore_config_snapshot(self, snapshot):
+        dataset_dir, classes, loaded_file, file_text, index, status = snapshot
+        self.dataset_dir_edit.setText(dataset_dir)
+        self.classes = classes
+        self._loaded_classes_file = loaded_file
+        self.classes_file_edit.setText(file_text)
+        self.class_combo.clear()
+        self.class_combo.addItems(classes)
+        self.class_combo.setCurrentIndex(index)
+        self.status_label.setText(status)
+        self._cand_sig = None
+        self.refresh_candidates()
 
     def load_classes(self, file_path):
         try:
-            file_ext = Path(file_path).suffix.lower()
-            if file_ext in ['.yaml', '.yml']:
-                import yaml
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    data = yaml.safe_load(f)
-                if 'names' in data:
-                    names = data['names']
-                    if isinstance(names, list):
-                        self.classes = [str(n) for n in names]
-                    elif isinstance(names, dict):
-                        self.classes = [str(names[k]) for k in sorted(names.keys())]
-            else:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    self.classes = [line.strip() for line in f if line.strip()]
-            
-            self.class_combo.clear()
-            self.class_combo.addItems(self.classes)
-            self.status_label.setText(f"已加载 {len(self.classes)} 个类别")
-            # 类别名变了（例如数字 id 回译成中文），已扫描的数据集要重扫一遍
-            # 才能让「数据集常用」候选和列表里的「种类」列用上新名字
-            if self.image_list_data:
-                self.load_dataset()
+            names = self._read_classes(file_path)
         except Exception as e:
             QMessageBox.critical(self.parent, "错误", f"加载类别失败: {e}")
+            self.classes_file_edit.setText(self._loaded_classes_file)
+            return False
+        if not self.check_unsaved_changes():
+            self.classes_file_edit.setText(self._loaded_classes_file)
+            return False
+        original = self._config_snapshot()
+        self._apply_classes(names, file_path)
+        # 已经确认离开，内部重载不能再次提示；保存时使用的是更换前的类别表。
+        if self.image_list_data:
+            self.dataset_dir_edit.setText(self._loaded_dataset_dir)
+            if not self.load_dataset(check_unsaved=False):
+                self._restore_config_snapshot(original)
+                return False
+        return True
 
     def _resolve_class_name(self, raw):
         """归一化类别名：若为纯数字且类别表已加载且索引合法，自动回译为 self.classes[idx] 对应的中文名；
@@ -735,6 +823,10 @@ class AnnotationModule:
         name = str(name or '').strip()
         if not name:
             return
+        if self.annot_format == 'txt' and name not in self.classes:
+            # “类#7”只是未知 ID 的显示名，不能追加后把原 ID 7 重映射成 0。
+            self.status_label.setText("请先加载包含该类别 ID 的类别文件")
+            return
         idx = self._ensure_class(name)      # 不在类别表里就自动补进去
         if idx >= 0:
             self.class_combo.blockSignals(True)
@@ -809,37 +901,37 @@ class AnnotationModule:
         return None
 
     def _count_txt_labels(self, txt_path):
-        """轻量统计 YOLO txt：返回 (实例数, 类别名集合, 各类别实例数)，不读图片所以很快"""
+        """与预览共用检测 TXT 校验；无效文件不计入有效标注。"""
         names = set()
         counter = {}
         count = 0
-        try:
-            text = Path(txt_path).read_text(encoding='utf-8', errors='ignore')
-        except Exception:
-            return 0, names, counter
-        for line in text.splitlines():
-            parts = line.split()
-            if len(parts) < 5:
-                continue
-            try:
-                cid = int(float(parts[0]))
-            except ValueError:
-                continue
+        for cid, _cx, _cy, _bw, _bh in read_txt_annotations(txt_path):
             count += 1
             nm = self.classes[cid] if 0 <= cid < len(self.classes) else f"类#{cid}"
             names.add(nm)
             counter[nm] = counter.get(nm, 0) + 1
         return count, names, counter
 
-    def load_dataset(self, select_first=True):
+    def load_dataset(self, select_first=True, *, check_unsaved=True):
         dataset_dir = self.dataset_dir_edit.text()
-        if not dataset_dir: return
-
         path = Path(dataset_dir)
+        if not dataset_dir or not path.is_dir():
+            QMessageBox.warning(self.parent, "无法加载", "请选择有效的数据集目录")
+            self.dataset_dir_edit.setText(self._loaded_dataset_dir)
+            return False
+        if check_unsaved and not self.check_unsaved_changes():
+            self.dataset_dir_edit.setText(self._loaded_dataset_dir)
+            return False
+
         img_exts = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff'}
-        img_files = sorted([p for p in path.rglob("*") if p.suffix.lower() in img_exts])
+        try:
+            img_files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in img_exts)
+        except OSError as exc:
+            QMessageBox.warning(self.parent, "无法加载", f"无法扫描数据集: {exc}")
+            self.dataset_dir_edit.setText(self._loaded_dataset_dir)
+            return False
         
-        self.image_list_data = []
+        image_list_data = []
         dataset_counts = {}          # 全数据集各类别实例数（用于「数据集常用」候选）
         for img_path in img_files:
             # 按当前格式定位标注文件（同目录同名 -> images/labels 兄弟目录）
@@ -848,44 +940,46 @@ class AnnotationModule:
             annot_count = 0
             has_annot = False
             label_types = set()
+            label_error = None
 
             if label_path:
-                if self.annot_format == 'txt':
-                    # TXT 只统计行数与类别，不必读图片（读尺寸会让扫描变很慢）
-                    annot_count, label_types, cnt = self._count_txt_labels(label_path)
-                    has_annot = annot_count > 0
-                    for k, v in cnt.items():
-                        dataset_counts[k] = dataset_counts.get(k, 0) + v
-                else:
-                    has_annot = True
-                    try:
-                        root = ET.parse(str(label_path)).getroot()
-                        for obj in root.findall('object'):
-                            name_el = obj.find('name')
-                            if name_el is None or not (name_el.text or '').strip():
-                                continue
-                            annot_count += 1
-                            nm = self._resolve_class_name(name_el.text)
+                try:
+                    if self.annot_format == 'txt':
+                        annot_count, label_types, cnt = self._count_txt_labels(label_path)
+                        has_annot = annot_count > 0
+                        for k, v in cnt.items():
+                            dataset_counts[k] = dataset_counts.get(k, 0) + v
+                    else:
+                        objects = read_xml_objects(label_path, self.classes or None)
+                        has_annot = True
+                        annot_count = len(objects)
+                        for obj in objects:
+                            nm = obj['name']
                             label_types.add(nm)
                             dataset_counts[nm] = dataset_counts.get(nm, 0) + 1
-                    except Exception:
-                        has_annot = False
-                        annot_count = 0
+                except LabelFormatError as exc:
+                    label_error = str(exc)
             
-            self.image_list_data.append({
+            image_list_data.append({
                 'path': str(img_path),
                 'name': img_path.name,
                 'has_annotation': has_annot,
                 'annot_count': annot_count,
                 'label_types': list(label_types),
-                'label_path': str(label_path) if label_path else None
+                'label_path': str(label_path) if label_path else None,
+                'label_error': label_error,
             })
 
+        self.image_list_data = image_list_data
+        self._loaded_dataset_dir = dataset_dir
         self.update_image_list_ui()
         self.last_selected_row = -1
         self.current_image_path = None
         self.boxes = []
         self.is_modified = False
+        self._label_load_error = None
+        self.current_cv_img = None
+        self.btn_save_annot.setEnabled(False)
         self.qt_pixmap = None
         self._scaled_pix = None
         self._scaled_key = None
@@ -905,6 +999,7 @@ class AnnotationModule:
         if select_first and self.image_list_data:
             self.image_list.selectRow(0)
             self.load_image_data(0)
+        return True
 
     def _update_dataset_status(self):
         """状态栏显示当前格式下的扫描结果（一张都没找到时给出明确提示，避免误以为数据丢了）"""
@@ -954,7 +1049,10 @@ class AnnotationModule:
                 types = "、".join(data['label_types']) if data['label_types'] else "无"
                 name_item.setToolTip(f"{data['name']}\n标注类别：{types}")
                 tbl.setItem(i, 0, name_item)
-                item_status = QTableWidgetItem("是" if data['has_annotation'] else "否")
+                item_status = QTableWidgetItem("无效" if data.get('label_error') else
+                                              "是" if data['has_annotation'] else "否")
+                if data.get('label_error'):
+                    item_status.setToolTip(data['label_error'])
                 item_status.setForeground(
                     QColor(theme.OK if data['has_annotation'] else theme.TEXT_MUTE))
                 item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -980,8 +1078,7 @@ class AnnotationModule:
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
             )
             if reply == QMessageBox.StandardButton.Yes:
-                self.save_annotation()
-                return True
+                return self.save_annotation()
             elif reply == QMessageBox.StandardButton.No:
                 return True # 允许切换，不保存
             else:
@@ -1006,27 +1103,14 @@ class AnnotationModule:
 
     def _load_xml_boxes(self, label_path):
         """读取 VOC XML -> self.boxes（像素坐标）"""
-        try:
-            root = ET.parse(label_path).getroot()
-            for obj in root.findall('object'):
-                name_el = obj.find('name')
-                bnd = obj.find('bndbox')
-                if name_el is None or bnd is None:
-                    continue
-                name = self._resolve_class_name(name_el.text)
-                if not name:
-                    continue
-                x1, x2 = sorted((int(float(bnd.findtext('xmin', '0') or 0)),
-                                 int(float(bnd.findtext('xmax', '0') or 0))))
-                y1, y2 = sorted((int(float(bnd.findtext('ymin', '0') or 0)),
-                                 int(float(bnd.findtext('ymax', '0') or 0))))
-                cid = self._ensure_class(name)
-                self.boxes.append({
-                    'class_id': cid, 'class_name': name,
-                    'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2
-                })
-        except Exception as e:
-            print(f"XML 标注解析失败: {e}")
+        # 完整解析成功后再接收结果，避免坏对象后面的标注被静默丢掉。
+        objects = read_xml_objects(label_path, self.classes or None)
+        for obj in objects:
+            name = obj['name']
+            self.boxes.append({
+                'class_id': self._ensure_class(name), 'class_name': name,
+                'x1': obj['x1'], 'y1': obj['y1'], 'x2': obj['x2'], 'y2': obj['y2'],
+            })
 
     def _load_txt_boxes(self, label_path):
         """读取 YOLO TXT -> self.boxes（归一化坐标转像素）
@@ -1034,14 +1118,10 @@ class AnnotationModule:
         类别名优先用已加载的类别表回译（class_id 即行号）；类别表未加载时保留
         原始 class_id 并显示为「类#id」，保存时仍能写回正确的数字索引。
         """
-        try:
-            objs = read_txt_objects(
-                Path(label_path), self.img_width, self.img_height,
-                self.classes if self.classes else None
-            )
-        except Exception as e:
-            print(f"TXT 标注解析失败: {e}")
-            return
+        objs = read_txt_objects(
+            Path(label_path), self.img_width, self.img_height,
+            self.classes if self.classes else None
+        )
         for o in objs:
             cid = o.get('cls_id', -1)
             try:
@@ -1061,17 +1141,20 @@ class AnnotationModule:
             })
 
     def load_image_data(self, row):
-        if row < 0: return
-        self.last_selected_row = row
+        if not 0 <= row < len(self.image_list_data):
+            return False
         data = self.image_list_data[row]
-        self.current_image_path = data['path']
-        
         # 优化1：只读取一次硬盘（imread_unicode 兼容中文路径）
-        self.current_cv_img = imread_unicode(self.current_image_path)
-        if self.current_cv_img is None: 
+        image = imread_unicode(data['path'])
+        if image is None:
             QMessageBox.warning(self.parent, "错误", "无法读取图像")
-            return
-            
+            if self.last_selected_row >= 0:
+                self.image_list.selectRow(self.last_selected_row)
+            return False
+
+        self.last_selected_row = row
+        self.current_image_path = data['path']
+        self.current_cv_img = image
         self.qt_pixmap = cv_img_to_qt(self.current_cv_img)
         self.img_height, self.img_width = self.current_cv_img.shape[:2]
         # 让显示框跟着这张图的宽高比走（否则框比图宽就会在两侧留出空条）
@@ -1079,26 +1162,36 @@ class AnnotationModule:
             self.image_frame.set_ratio(self.img_width / self.img_height)
         
         self.boxes = []
+        self.cancel_drawing()
         self.current_box = None
         self.is_modified = False
+        self._label_load_error = None
         # 重置框编辑状态
         self.selected_box_index = -1
         self.resize_handle = None
         self.moving_box = False
         
         # 解析标注（按当前格式：VOC XML 或 YOLO TXT）
-        if data['label_path'] and Path(data['label_path']).exists():
-            if self.annot_format == 'txt':
-                self._load_txt_boxes(data['label_path'])
-            else:
-                self._load_xml_boxes(data['label_path'])
+        if data['label_path']:
+            try:
+                if self.annot_format == 'txt':
+                    self._load_txt_boxes(data['label_path'])
+                else:
+                    self._load_xml_boxes(data['label_path'])
+            except LabelFormatError as exc:
+                self.boxes = []
+                self._label_load_error = str(exc)
+                QMessageBox.warning(self.parent, "标注无法编辑",
+                                    f"{exc}\n为保护原文件，已禁止保存。请修正标注后重新加载。")
 
         self.refresh_candidates()   # 框集合变了 -> 本图候选类别跟着刷新
-        self.btn_save_annot.setEnabled(True)
+        self.btn_save_annot.setEnabled(not self._label_load_error)
 
         # 本图已有标注 -> 预选该图框数最多的类别，按 W 拖框就能直接画
         picked = self._auto_pick_class_for_image()
         note = f"正在标注: {data['name']}"
+        if self._label_load_error:
+            note = f"标注无效，已禁止保存：{self._label_load_error}"
         if picked:
             note += f"　·　已预选「{picked[0]}」(本图 {picked[1]} 个框)"
         self.status_label.setText(note)
@@ -1107,6 +1200,7 @@ class AnnotationModule:
         self.reset_view_fit()
         self._update_img_count()   # 右上角「当前第几张 / 共多少张」
         self.save_settings()  # 记住当前编辑的图片
+        return True
 
     # ================= 优化3：视图变换与渲染 (QPainter) =================
 
@@ -1731,7 +1825,8 @@ class AnnotationModule:
         # 检查未保存的修改
         if not self.check_unsaved_changes():
             return
-        self.load_image_data(target)
+        if not self.load_image_data(target):
+            return
         self.image_list.selectRow(target)
         item = self.image_list.item(target, 0)
         if item:
@@ -1798,8 +1893,9 @@ class AnnotationModule:
         self.image_list.setItem(row, 2, QTableWidgetItem(str(len(self.boxes))))
 
     def enable_draw_box(self, checked):
-        if not self.qt_pixmap:
+        if not self.qt_pixmap or self._label_load_error:
             self.btn_draw_box.setChecked(False)
+            self.drawing = False
             return
         self.drawing = checked
         if checked:
@@ -1857,6 +1953,8 @@ class AnnotationModule:
     def _write_xml(self, save_path, img_path):
         """写出 VOC XML（像素坐标，name 写类别名）"""
         W, H = int(self.img_width), int(self.img_height)
+        if W <= 0 or H <= 0:
+            raise ValueError("图片宽高必须大于 0")
         if self.current_cv_img is not None and self.current_cv_img.ndim == 3:
             depth = int(self.current_cv_img.shape[2])
         else:
@@ -1875,10 +1973,14 @@ class AnnotationModule:
         ET.SubElement(root, 'segmented').text = '0'
 
         for box in self.boxes:
+            if not all(math.isfinite(float(box[key])) for key in ('x1', 'y1', 'x2', 'y2')):
+                raise ValueError("检测框坐标必须为有限数值")
             x1 = max(0, min(int(box['x1']), W))
             y1 = max(0, min(int(box['y1']), H))
             x2 = max(0, min(int(box['x2']), W))
             y2 = max(0, min(int(box['y2']), H))
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError("检测框宽高必须大于 0，保存已取消")
             obj = ET.SubElement(root, 'object')
             ET.SubElement(obj, 'name').text = str(box['class_name'])
             ET.SubElement(obj, 'pose').text = 'Unspecified'
@@ -1892,32 +1994,40 @@ class AnnotationModule:
 
         ET.indent(root, space='    ')
         xml_str = '<?xml version="1.0" ?>\n' + ET.tostring(root, encoding='unicode') + '\n'
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(save_path, 'w', encoding='utf-8') as f:
-            f.write(xml_str)
+        _atomic_write_text(save_path, xml_str)
 
     def _write_txt(self, save_path):
         """写出 YOLO TXT（每行 class_id cx cy w h，归一化到 0~1）"""
         W, H = float(self.img_width), float(self.img_height)
+        if not math.isfinite(W) or not math.isfinite(H) or W <= 0 or H <= 0:
+            raise ValueError("图片宽高必须是大于 0 的有限数值")
         lines = []
         for box in self.boxes:
             cid = self._class_id_of(box)
+            if not 0 <= cid < len(self.classes):
+                raise ValueError(f"类别 ID {cid} 不在当前类别表中，请先修正类别")
+            if not all(math.isfinite(float(box[key])) for key in ('x1', 'y1', 'x2', 'y2')):
+                raise ValueError("检测框坐标必须为有限数值")
             x1 = max(0.0, min(float(box['x1']), W))
             y1 = max(0.0, min(float(box['y1']), H))
             x2 = max(0.0, min(float(box['x2']), W))
             y2 = max(0.0, min(float(box['y2']), H))
             if x2 <= x1 or y2 <= y1:
-                continue
+                raise ValueError("检测框宽高必须大于 0，保存已取消")
             cx = ((x1 + x2) / 2.0) / W
             cy = ((y1 + y2) / 2.0) / H
             bw = (x2 - x1) / W
             bh = (y2 - y1) / H
-            lines.append(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        save_path.write_text('\n'.join(lines) + ('\n' if lines else ''), encoding='utf-8')
+            lines.append(f"{cid} {cx:.10g} {cy:.10g} {bw:.10g} {bh:.10g}")
+        _atomic_write_text(save_path, '\n'.join(lines) + ('\n' if lines else ''))
 
     def save_annotation(self):
-        if not self.current_image_path: return
+        """成功落盘返回 True；任何失败都保留当前编辑状态。"""
+        if not self.current_image_path:
+            return False
+        if self._label_load_error:
+            QMessageBox.warning(self.parent, "无法保存", "原标注未能完整加载，为保护文件已禁止覆盖保存。")
+            return False
 
         # TXT 模式：class_id 是数字索引，必须有类别表才能保证写出的 id 正确
         if self.annot_format == 'txt' and not self.classes:
@@ -1926,7 +2036,7 @@ class AnnotationModule:
                 "YOLO TXT 使用数字类别索引（class_id），请先在「类别文件」中加载类别列表：\n"
                 "每行一个类别名，行号即 class_id。"
             )
-            return
+            return False
 
         img_path = Path(self.current_image_path)
         suffix = '.txt' if self.annot_format == 'txt' else '.xml'
@@ -1943,8 +2053,7 @@ class AnnotationModule:
                     idx = len(parts) - 1 - parts[::-1].index('images')
                     parts[idx] = 'labels'
                     label_path = Path(*parts).with_suffix(suffix)
-                    if label_path.parent.exists():
-                        save_path = label_path
+                    save_path = label_path
                 except: pass
 
         try:
@@ -1961,6 +2070,8 @@ class AnnotationModule:
                 self.image_list_data[curr_row]['has_annotation'] = len(self.boxes) > 0
                 self.image_list_data[curr_row]['annot_count'] = len(self.boxes)
                 self.update_image_list_ui_item(curr_row)
+            return True
 
         except Exception as e:
             QMessageBox.critical(self.parent, "错误", f"保存失败: {e}")
+            return False

@@ -81,154 +81,91 @@ SFX_REPACK = "--sfx-repack" in sys.argv
 PURGE = "--purge-stale" in sys.argv
 
 
-README = """YOLO 工作台 — 使用说明
+README = r"""YOLO 工作台 — 使用说明（文件夹版）
 ================================================================
 
-一、怎么运行
-----------------------------------------------------------------
-1. 把整个 YOLOToolBox 文件夹解压到任意位置（桌面、D 盘都行，
-   路径建议不要带中文和空格，能少踩一些坑）。
-2. 双击文件夹里的 YOLOToolBox.exe 即可启动。
-3. 首次启动会慢一些（10~30 秒），因为要加载 PyTorch，属正常现象。
+一、启动
+完整解压压缩包，双击文件夹内的 YOLOToolBox.exe。
+适用 Windows 10 / 11 64 位，无需另装 Python。
+程序自带 yolov8n.pt；自己的检测模型可在「推理模型」中选择「自定义...」加载。
 
-不需要安装 Python，也不需要安装任何环境。目标电脑要求：
-Windows 10 / 11，64 位。
+二、三个页面怎么用
+智能识别：选择图片、MP4、摄像头或桌面，设置模型和阈值，开始识别。
+  图片文件夹只读取当前层，点击列表或上一张 / 下一张逐张识别。
+  「保存结果」保存图片或视频、摄像头、桌面的当前帧；有检测目标时，
+  同时保存同名 JSON（类别、置信度及像素框坐标）。不提供批量导出或整段视频导出。
+数据集标注：选择数据集目录、类别文件和 VOC XML / YOLO TXT 格式后加载。
+  W 绘制框，双击框改类别，Delete 删除，Ctrl+S 保存；滚轮缩放，右键平移。
+  格式选择只读写对应文件，不做 XML 与 TXT 转换。
+  TXT 类别 ID 从 0 开始；classes.txt 每行一个类别，也可加载 YAML 的 names。
+数据集管理：打开数据集文件夹，递归扫描；查看类别统计、按类别筛选和随机抽样。
+  此页只读源数据；TXT 或数字类别名 XML 需加载类别名列表。
 
+三、数据保护
+图片与标注主名要一致，可同目录存放，也可使用对应的 images / labels 目录。
+关闭、重载或更换类别文件前会询问是否保存；取消或保存失败时保留当前编辑。
+无法完整解析的标注不会被检测框格式直接覆盖。重要数据请先备份。
+当前界面用于水平矩形框目标检测，没有训练、评估或模型导出入口。
 
-二、包含哪些功能
-----------------------------------------------------------------
-1. 智能识别   单图 / 整个文件夹批量 / 摄像头 / 桌面截屏 / 视频
-2. 数据集标注 VOC XML / YOLO TXT 两种标注格式，可一键切换查看与编辑
-              · 标注格式下拉框切换 XML（像素坐标）或 TXT（归一化坐标），
-                切换后只读写对应格式的文件，互不覆盖
-              · 十字辅助线（labelImg 风格）贯穿整幅图像，方便精准贴合
-                虫体边缘；按钮或快捷键 C 开关，状态会被记住
-              · 保存 TXT 前需要先加载「类别文件」（每行一个类别名，
-                行号即 class_id）
-              · 候选类别面板：左栏列出「本图已框」的类别（按框数降序）
-                与「数据集常用」类别，点一下或按数字键即可换目标类别；
-                打开图片还会自动预选本图最高频类别
-              · 框按类别配色（同一类别在标注页与数据集管理页颜色一致），
-                框线细致（普通 1px / 选中 2px），类别名是纯文字不带底色，
-                选中框另有 8 个手柄可拖拽缩放
-              · 支持拖拽移动 / 手柄缩放 / 在图上双击框改类别 / Delete 删除
-              · 快捷键：W 进入或退出绘制框，A / D 上一张 / 下一张
-                （← → 同样可用），1~9 选第 N 个候选类别，R 沿用选中框的
-                类别，C 开关十字辅助线，Delete 删除选中框，Esc 取消绘制
-3. 数据集管理 类别实例分布（色条按框数分级：≥1000 绿 / 500~1000 黄 /
-              <500 红，高度随类别数撑开、一次列完，点击弹出完整数量表）、
-              按标注状态 / 类别 / 文件名筛选、按类别筛选后自动居中放大到
-              该类的标注框、随机抽样、叠加标注框预览
-4. 界面      浅色主题，配色统一；按钮分主次 —— 主操作是实心蓝按钮，
-              清空所有 / 删除框 这类破坏性操作是红字描边、悬停才填色，
-              翻页等轻量动作是无边框文字按钮。图像显示区保留深色视口。
+四、配置与排错
+配置：程序目录的 config/user_settings.json，记住模型、参数和上次的数据路径。
+目录不可写时，改存 %APPDATA%\YOLOToolBox\config\user_settings.json。
+程序日志：程序目录的 crash_log.txt。
+文件夹版直接使用本目录，不需要单文件版的解压缓存。
 
-
-三、关于模型
-----------------------------------------------------------------
-1. 程序自带一个 yolov8n.pt（COCO 80 类通用模型），开箱可用。
-2. 用你自己训练的模型：把 .pt 文件拷到本文件夹下，然后在
-   「推理模型」下拉框里选「自定义...」选中它。
-3. 换电脑后如果之前在别的盘符存过模型路径，程序会自动忽略
-   失效路径并回退到内置模型，不会报错。
-
-
-四、参数会记住吗
-----------------------------------------------------------------
-会。程序会把上次用的模型、置信度、IoU、NMS 开关、上次打开的
-文件夹和图片记在 config\\user_settings.json 里，下次启动自动恢复。
-标注页也会记住上次的数据集目录、类别文件、标注格式（XML/TXT）
-以及十字辅助线的开关状态。
-如果程序目录不可写（比如装在 C:\\Program Files），配置会自动
-改存到 %APPDATA%\\YOLOToolBox\\config\\ 下。
-
-
-五、出问题了怎么办
-----------------------------------------------------------------
-1. 先看程序目录下的 crash_log.txt，里面有具体的报错信息。
-2. 如果双击没反应，可以用命令行运行 exe 看输出：
-       YOLOToolBox.exe > log.txt 2>&1
-3. 显卡提示：本包是 CPU 版，用的是 CPU 推理，不依赖显卡驱动。
-   单张 5472x3648 的大图约 1~3 秒。
+自检：在程序文件夹打开 PowerShell，执行：
+  $report = Join-Path $env:TEMP "YOLOToolBox_selftest.txt"
+  .\YOLOToolBox.exe --selftest $report
+报告应有 model_loaded = True、inference = OK，末尾为 SELFTEST OK。
+自检验证启动、内置模型推理和绘图；不覆盖真实摄像头或标注保存操作。
 """
 
 
-ONE_FILE_README = """YOLO 工作台 — 使用说明（单文件版）
+ONE_FILE_README = r"""YOLO 工作台 — 使用说明（单文件版）
 ================================================================
 
-一、怎么运行
-----------------------------------------------------------------
-1. 双击 YOLOToolBox.exe 即可启动，不需要解压、不需要安装。
+一、启动
+双击 YOLOToolBox.exe，适用 Windows 10 / 11 64 位，无需另装 Python。
+首次启动会显示解压进度；之后复用本机缓存，载荷版本变化时自动更新。
+程序自带 yolov8n.pt；自己的检测模型可在「推理模型」中选择「自定义...」加载。
 
-2. 首次启动会慢一些（约 1 分钟）：程序要把内置运行环境（约 770MB）
-   解压到本机缓存目录，界面上会有一个进度条，请耐心等它跑完。
-   这次解压只做一次，之后每次启动都很快。
+二、三个页面怎么用
+智能识别：选择图片、MP4、摄像头或桌面，设置模型和阈值，开始识别。
+  图片文件夹只读取当前层，点击列表或上一张 / 下一张逐张识别。
+  「保存结果」保存图片或视频、摄像头、桌面的当前帧；有检测目标时，
+  同时保存同名 JSON（类别、置信度及像素框坐标）。不提供批量导出或整段视频导出。
+数据集标注：选择数据集目录、类别文件和 VOC XML / YOLO TXT 格式后加载。
+  W 绘制框，双击框改类别，Delete 删除，Ctrl+S 保存；滚轮缩放，右键平移。
+  格式选择只读写对应文件，不做 XML 与 TXT 转换。
+  TXT 类别 ID 从 0 开始；classes.txt 每行一个类别，也可加载 YAML 的 names。
+数据集管理：打开数据集文件夹，递归扫描；查看类别统计、按类别筛选和随机抽样。
+  此页只读源数据；TXT 或数字类别名 XML 需加载类别名列表。
 
-3. 缓存位置（想彻底卸载时删掉这个文件夹即可）：
-       %LOCALAPPDATA%\\YOLOToolBox\\
-   里面 app\\ 是程序本体，launcher.log 是启动日志。
+三、数据保护
+图片与标注主名要一致，可同目录存放，也可使用对应的 images / labels 目录。
+关闭、重载或更换类别文件前会询问是否保存；取消或保存失败时保留当前编辑。
+无法完整解析的标注不会被检测框格式直接覆盖。重要数据请先备份。
+当前界面用于水平矩形框目标检测，没有训练、评估或模型导出入口。
 
-4. 换用新版本时，程序会自动检测并覆盖更新，不会清掉你的配置和
-   模型文件。
+四、缓存、配置与排错
+程序缓存：%LOCALAPPDATA%\YOLOToolBox\app\
+配置：缓存内的 config/user_settings.json，记住模型、参数和上次的数据路径。
+目录不可写时，改存 %APPDATA%\YOLOToolBox\config\user_settings.json。
+启动器日志：%LOCALAPPDATA%\YOLOToolBox\launcher.log
+程序日志：%LOCALAPPDATA%\YOLOToolBox\app\crash_log.txt
+更新以覆盖方式解压，保留配置和用户额外放入的模型；删除缓存前请备份这些文件。
 
-不需要安装 Python，也不需要安装任何环境。目标电脑要求：
-Windows 10 / 11，64 位。
+在 EXE 所在文件夹打开 PowerShell，可执行：
+  .\YOLOToolBox.exe --sfx-info      查看载荷和缓存状态（同时写入启动器日志）
+  .\YOLOToolBox.exe --sfx-extract   只解压，不启动主程序
+  .\YOLOToolBox.exe --sfx-reset     强制重新解压并启动
+解压使用进程锁；意外退出后重新运行即可恢复，不需要手动删除锁文件。
 
-
-二、包含哪些功能
-----------------------------------------------------------------
-1. 智能识别   单图 / 整个文件夹批量 / 摄像头 / 桌面截屏 / 视频
-2. 数据集标注 VOC XML / YOLO TXT 两种标注格式，可一键切换查看与编辑
-              · 十字辅助线（labelImg 风格）贯穿整幅图像
-              · 候选类别面板：左栏列出「本图已框」前 6 个类别
-                「数据集常用」前 3 个类别，点一下或按数字键即可
-                换目标类别；打开图片还会自动预选本图最高频类别
-              · 在图上双击某个框，可弹出下拉框改它的类别
-              · 图像列表上方显示「当前第几张 / 共多少张」（如 100 / 2928），
-                导入数据集后自动显示第一张图
-              · 框按类别配色（同一类别在标注页与数据集管理页颜色一致），
-                框线细致（普通 1px / 选中 2px），类别名是纯文字不带底色；
-                选中框另有 8 个手柄可拖拽缩放
-              · 快捷键：W 进入或退出绘制框，A / D 上一张 / 下一张
-                （← → 同样可用），1~9 选第 N 个候选类别，
-                R 沿用选中框的类别，C 开关十字辅助线，
-                Delete 删除选中框，Esc 取消绘制，Ctrl+S 保存
-3. 数据集管理 类别实例分布（色条按框数分级：≥1000 绿 / 500~1000 黄 /
-              <500 红，高度随类别数撑开、一次列完，点击弹出完整数量表）、
-              按标注状态 / 类别 / 文件名筛选、
-              按类别筛选后自动居中放大到该类的标注框、
-              随机抽样、叠加标注框预览
-4. 图像预览   自动等比铺满显示区，切页签 / 拖窗口大小都会重新适配；
-              显示框会跟随图片自身的宽高比（不再出现两侧的空白条），
-              手动缩放或平移后保持你的视角，「复位视图」回到自适应
-5. 界面      浅色主题，配色统一；按钮分主次 —— 主操作是实心蓝按钮
-              （开始识别 / 保存标注 / 打开数据集文件夹），
-              清空所有 / 删除框 这类破坏性操作是红字描边、悬停才填色，
-              翻页等轻量动作是无边框文字按钮。
-              图像显示区保留深色视口，便于看清框线和小目标。
-
-
-三、关于模型
-----------------------------------------------------------------
-1. 程序自带一个 yolov8n.pt（COCO 80 类通用模型），开箱可用。
-2. 用你自己训练的模型：在「推理模型」下拉框里选「自定义...」选中 .pt。
-
-
-四、参数会记住吗
-----------------------------------------------------------------
-会。配置随程序缓存在 %LOCALAPPDATA%\\YOLOToolBox\\app\\config\\
-user_settings.json，下次启动自动恢复（含标注页的数据集目录、
-类别文件、标注格式、十字辅助线开关、候选类别「自动预选」开关）。
-
-
-五、出问题了怎么办
-----------------------------------------------------------------
-1. 先看 %LOCALAPPDATA%\\YOLOToolBox\\launcher.log（启动器日志）
-   与 %LOCALAPPDATA%\\YOLOToolBox\\app\\crash_log.txt（程序日志）。
-2. 启动异常时可在命令行执行：
-       YOLOToolBox.exe --sfx-info      查看内嵌载荷信息
-       YOLOToolBox.exe --sfx-reset     强制重新解压
-3. 本包是 CPU 版，不依赖显卡驱动；单张 5472x3648 大图约 1~3 秒。
+自检使用绝对报告路径，便于在缓存目录外查找：
+  $report = Join-Path $env:TEMP "YOLOToolBox_selftest.txt"
+  .\YOLOToolBox.exe --selftest $report
+报告应有 model_loaded = True、inference = OK，末尾为 SELFTEST OK。
+自检验证启动、内置模型推理和绘图；不覆盖真实摄像头或标注保存操作。
 """
 
 
@@ -237,6 +174,41 @@ user_settings.json，下次启动自动恢复（含标注页的数据集目录�
 # ---------------------------------------------------------------------------
 def human(n):
     return f"{n / 1048576:,.0f} MB"
+
+
+def build_environment(environ=None, *, prefix=None, base_prefix=None):
+    """只让 PyInstaller 从 Windows 和当前 Python 环境查找 DLL。
+
+    继承整份 PATH 会把 Poppler 等外部工具的同名 DLL 收进包里。
+    系统目录优先，Python/Conda 的 DLL、Library/bin 仍保留供 ffi/Tcl/Tk 使用；
+    虚拟环境还需保留基础解释器目录。此函数不修改当前进程的环境。
+    """
+    env = dict(os.environ if environ is None else environ)
+    if sys.platform != 'win32':
+        return env
+
+    def get_variable(name):
+        return next((value for key, value in env.items() if key.upper() == name), None)
+
+    system_root = get_variable('SYSTEMROOT') or get_variable('WINDIR')
+    if not system_root:
+        raise RuntimeError('无法确定 Windows 系统目录：缺少 SystemRoot / WINDIR')
+    system_root = Path(system_root)
+    paths = [system_root / 'System32', system_root]
+    for location in (prefix or sys.prefix, base_prefix or sys.base_prefix):
+        location = Path(location)
+        paths.extend((location, location / 'Library' / 'bin',
+                      location / 'DLLs', location / 'Scripts'))
+
+    # 不接受外部 Python/Qt 搜索目录；其余构建开关和运行时隔离设置照常保留。
+    remove = {'PATH', 'PYTHONPATH', 'PYTHONHOME', 'QT_PLUGIN_PATH',
+              'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'}
+    env = {key: value for key, value in env.items() if key.upper() not in remove}
+    unique = {}
+    for path in paths:
+        unique.setdefault(os.path.normcase(os.path.normpath(str(path))), str(path))
+    env['PATH'] = os.pathsep.join(unique.values())
+    return env
 
 
 def replace_with_retry(src: Path, dst: Path, tries: int = 8, delay: float = 1.5):
@@ -452,7 +424,7 @@ def main():
 
     stamp = datetime.now().strftime("%Y%m%d")
     clock = datetime.now().strftime("%H%M%S")
-    env = dict(os.environ)
+    env = build_environment()
     RELEASE.mkdir(exist_ok=True)
 
     # ================= 文件夹绿色版 =================
@@ -517,14 +489,12 @@ def main():
             print("        去掉 --sfx-repack 重新完整构建一次。")
             return 1
 
-    # 3) 构建启动器
-    launcher = SFX_LAUNCHER_DIST / f"{LAUNCHER_EXE_NAME}.exe"
-    if not launcher.is_file():
-        print("\n构建启动器 ...")
-        launcher = build_launcher(env)
-        if launcher is None:
-            print("[失败] 启动器构建失败。")
-            return 1
+    # 3) 始终重新构建启动器；repack 只复用主程序与载荷。
+    print("\n构建启动器 ...")
+    launcher = build_launcher(env)
+    if launcher is None:
+        print("[失败] 启动器构建失败。")
+        return 1
 
     # 4) 拼接 → dist/YOLOToolBox.exe 与 release/...
     version = concat_sfx(launcher, PAYLOAD, DIST_EXE)

@@ -17,6 +17,7 @@
    (data.yaml 或 classes.txt) 后可回译为中文。
 """
 import random
+import math
 from pathlib import Path
 from collections import OrderedDict, defaultdict
 
@@ -33,7 +34,7 @@ from PyQt6.QtWidgets import (
     QSplitter, QPlainTextEdit, QDialog,
 )
 
-from .utils import (ZoomableImageLabel, set_variant,
+from .utils import (ZoomableImageLabel, set_variant, imread_unicode,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 
@@ -100,11 +101,17 @@ def find_label_path(img_path):
     return None, None
 
 
+class LabelFormatError(ValueError):
+    """标注无法完整解析；调用方不能把不完整结果写回源文件。"""
+
+
 def read_xml_objects(xml_path, class_names=None):
     """解析 VOC XML -> [{cls_id, name, x1,y1,x2,y2}]（像素坐标）"""
     objs = []
     try:
         root = ET.parse(str(xml_path)).getroot()
+        if root.tag != 'annotation':
+            raise ValueError("缺少 VOC annotation 根节点")
         # 读取 XML 内声明尺寸（若存在，供 txt 归一化）
         w_el, h_el = root.find('size/width'), root.find('size/height')
         img_w = int(w_el.text) if (w_el is not None and w_el.text) else None
@@ -113,18 +120,17 @@ def read_xml_objects(xml_path, class_names=None):
             name_el = obj.find('name')
             bnd = obj.find('bndbox')
             if name_el is None or bnd is None:
-                continue
+                raise ValueError("object 缺少 name 或 bndbox")
             raw = (name_el.text or '').strip()
             name = _resolve_name(raw, class_names)
             if not name:
-                continue
-            try:
-                x1, x2 = sorted((int(float(bnd.findtext('xmin', '0') or 0)),
-                                 int(float(bnd.findtext('xmax', '0') or 0))))
-                y1, y2 = sorted((int(float(bnd.findtext('ymin', '0') or 0)),
-                                 int(float(bnd.findtext('ymax', '0') or 0))))
-            except (ValueError, TypeError):
-                continue
+                raise ValueError("object 类别名为空")
+            x1, x2 = sorted((int(float(bnd.findtext('xmin'))),
+                             int(float(bnd.findtext('xmax')))))
+            y1, y2 = sorted((int(float(bnd.findtext('ymin'))),
+                             int(float(bnd.findtext('ymax')))))
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError("object 检测框宽高必须大于 0")
             # 类别索引：有类别表时按名称查；无类别表且为纯数字名时原样当索引（历史遗留）
             if class_names is not None:
                 cid = class_names.index(name) if name in class_names else -1
@@ -132,32 +138,55 @@ def read_xml_objects(xml_path, class_names=None):
                 cid = int(raw) if raw.isdigit() else -1
             objs.append({'cls_id': cid, 'name': name, 'raw': raw,
                          'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'w': img_w, 'h': img_h})
-    except Exception:
-        pass
+    except (OSError, ET.ParseError, ValueError, TypeError, OverflowError) as exc:
+        raise LabelFormatError(f"{Path(xml_path).name} 不是有效的 VOC 检测标注: {exc}") from exc
     return objs
 
 
-def read_txt_objects(txt_path, img_w, img_h, class_names=None):
-    """解析 YOLO txt -> [{cls_id, name, x1,y1,x2,y2}]（归一化转像素）"""
-    objs = []
+def read_txt_annotations(txt_path):
+    """读取检测框 TXT，先验证整文件，拒绝其他任务格式与非法坐标。"""
+    txt_path = Path(txt_path)
     try:
-        text = txt_path.read_text(encoding='utf-8', errors='ignore')
-    except Exception:
-        return objs
-    for line in text.splitlines():
+        text = txt_path.read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeError) as exc:
+        raise LabelFormatError(f"无法读取 {txt_path.name}: {exc}") from exc
+    rows = []
+    for line_no, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
             continue
         parts = line.split()
-        if len(parts) < 5:
-            continue
-        try:
-            cid = int(float(parts[0]))
-            cx, cy, bw, bh = (float(v) for v in parts[1:5])
-        except ValueError:
-            continue
-        if bw <= 0 or bh <= 0:
-            continue
+        reason = None
+        if len(parts) != 5:
+            reason = "检测标注必须恰好为 5 列：class_id cx cy width height"
+        else:
+            try:
+                if not parts[0].isascii() or not parts[0].isdigit():
+                    raise ValueError("类别 ID 必须是十进制非负整数")
+                cid = int(parts[0])
+                cx, cy, bw, bh = (float(v) for v in parts[1:])
+                if cid < 0:
+                    reason = "class_id 必须是非负整数"
+                elif not all(math.isfinite(v) for v in (cx, cy, bw, bh)):
+                    reason = "坐标必须为有限数值"
+                elif not (0 <= cx <= 1 and 0 <= cy <= 1 and 0 < bw <= 1 and 0 < bh <= 1):
+                    reason = "中心坐标须在 0～1，宽高须大于 0 且不超过 1"
+                # 六位小数保存会产生至多约 1e-6 的边界误差。
+                elif (cx - bw / 2 < -1e-6 or cy - bh / 2 < -1e-6
+                      or cx + bw / 2 > 1 + 1e-6 or cy + bh / 2 > 1 + 1e-6):
+                    reason = "检测框超出图片边界"
+            except (ValueError, OverflowError):
+                reason = "class_id 必须是整数，坐标必须是数值"
+        if reason:
+            raise LabelFormatError(f"{txt_path.name} 第 {line_no} 行：{reason}")
+        rows.append((cid, cx, cy, bw, bh))
+    return rows
+
+
+def read_txt_objects(txt_path, img_w, img_h, class_names=None):
+    """完整验证检测 TXT 后换算为像素；无效文件抛出 LabelFormatError。"""
+    objs = []
+    for cid, cx, cy, bw, bh in read_txt_annotations(txt_path):
         # 用 round 而非 int()：1/480 这类归一化值有浮点噪声，截断会造成 1px 系统性偏移，
         # 导致 XML->TXT->XML 往返坐标漂移。
         x1 = int(round(max(0.0, (cx - bw / 2.0) * img_w)))
@@ -171,19 +200,27 @@ def read_txt_objects(txt_path, img_w, img_h, class_names=None):
 
 def read_objects(sample, class_names=None):
     """按 sample 的 fmt 自动选择解析器（需要图像尺寸以渲染/换算 txt）"""
-    img = cv2.imread(str(sample['img']))
+    img = imread_unicode(str(sample['img']))
     if img is None:
         return img, []
     h, w = img.shape[:2]
     objs = []
     if sample['label'] and sample['fmt'] == 'xml':
-        objs = read_xml_objects(sample['label'], class_names)
+        try:
+            objs = read_xml_objects(sample['label'], class_names)
+            sample['label_error'] = None
+        except LabelFormatError as exc:
+            sample['label_error'] = str(exc)
         for o in objs:                       # 补齐缺失尺寸（xml 无 size 时用真实图）
             o.setdefault('w', w)
             o['w'] = o['w'] or w
             o['h'] = o['h'] or h
     elif sample['label'] and sample['fmt'] == 'txt':
-        objs = read_txt_objects(sample['label'], w, h, class_names)
+        try:
+            objs = read_txt_objects(sample['label'], w, h, class_names)
+            sample['label_error'] = None
+        except LabelFormatError as exc:
+            sample['label_error'] = str(exc)
     return img, objs
 
 
@@ -200,7 +237,7 @@ def scan_folder(root, class_names=None, progress_cb=None):
     """
     samples = []
     cls_map = OrderedDict()        # name -> {'objs':int, 'imgs':set}
-    stats = dict(imgs=0, labeled=0, empty_label=0, unlabeled=0,
+    stats = dict(imgs=0, labeled=0, empty_label=0, invalid_label=0, unlabeled=0,
                  xml=0, txt=0, objs=0, has_digit=False)
     files = sorted(p for p in Path(root).rglob('*') if p.is_file() and p.suffix.lower() in IMG_EXTS)
     total = len(files)
@@ -209,35 +246,30 @@ def scan_folder(root, class_names=None, progress_cb=None):
         n = 0
         classes = []
         digit = False
+        label_error = None
         if label:
             stats['xml' if fmt == 'xml' else 'txt'] += 1
             if fmt == 'xml':
-                for o in read_xml_objects(label, class_names):
-                    # 未解析数字名：未加载类别表，或数字索引越界
-                    if (o['raw'].isdigit() and (class_names is None
-                                                or int(o['raw']) >= len(class_names))):
-                        digit = True
-                    n += 1
-                    classes.append(o['name'])
-            else:  # txt: 快速数行并收集 class id（不逐行算框）
                 try:
-                    text = label.read_text(encoding='utf-8', errors='ignore')
-                    for line in text.splitlines():
-                        line = line.strip()
-                        if not line or line.startswith('#'):
-                            continue
-                        parts = line.split()
-                        if len(parts) < 5:
-                            continue
-                        try:
-                            cid = int(float(parts[0]))
-                        except ValueError:
-                            continue
+                    for o in read_xml_objects(label, class_names):
+                        # 未解析数字名：未加载类别表，或数字索引越界
+                        if (o['raw'].isdigit() and (class_names is None
+                                                    or int(o['raw']) >= len(class_names))):
+                            digit = True
+                        n += 1
+                        classes.append(o['name'])
+                except LabelFormatError as exc:
+                    label_error = str(exc)
+                    stats['invalid_label'] += 1
+            else:  # 与预览共用整文件校验，错误标注不计作背景或有效实例。
+                try:
+                    for cid, _cx, _cy, _bw, _bh in read_txt_annotations(label):
                         digit = digit or cid >= (len(class_names) if class_names else 0)
                         n += 1
                         classes.append(_name_from_id(cid, class_names))
-                except Exception:
-                    pass
+                except LabelFormatError as exc:
+                    label_error = str(exc)
+                    stats['invalid_label'] += 1
         # 收集类别统计
         uniq = []
         for c in classes:
@@ -246,11 +278,12 @@ def scan_folder(root, class_names=None, progress_cb=None):
                 uniq.append(c)
             cls_map[c]['objs'] += 1
             cls_map[c]['imgs'].add(idx)
-        if n == 0 and label is not None:
+        if n == 0 and label is not None and not label_error:
             stats['empty_label'] += 1
         samples.append({
             'img': img_path, 'label': label, 'fmt': fmt,
             'n': n, 'classes': list(dict.fromkeys(classes)), 'has_digit': digit,
+            'label_error': label_error,
         })
         stats['imgs'] += 1
         stats['objs'] += n
@@ -768,6 +801,9 @@ class DatasetModule:
         self._refresh_chart()
         self._refresh_summary()
         self.log(f"完成：{stats['imgs']} 张图 / {stats['objs']} 实例 / {stats['classes']} 类")
+        for sample in samples:
+            if sample.get('label_error'):
+                self.log(f"标注无效：{sample['label']}：{sample['label_error']}")
 
     # ================= 统计 / 展示 =================
     def _refresh_class_combo(self):
@@ -926,7 +962,12 @@ class DatasetModule:
         for r, si in enumerate(self._vis_rows):
             s = self.samples[si]
             fname = QTableWidgetItem(s['img'].name)
-            if s['fmt'] == 'xml':
+            if s.get('label_error'):
+                st = QTableWidgetItem("无效")
+                st.setForeground(QColor(theme.WARN))
+                st.setToolTip(s['label_error'])
+                fname.setToolTip(f"{s['img']}\n{s['label_error']}")
+            elif s['fmt'] == 'xml':
                 st = QTableWidgetItem("XML")
                 st.setForeground(QColor('#4caf50'))
             elif s['fmt'] == 'txt':
@@ -1025,6 +1066,9 @@ class DatasetModule:
                 f"　<span style='color:{theme.TEXT_MUTE}'>无标 {s['unlabeled']}</span><br>"
                 f"📦 实例 <b>{s['objs']}</b>　平均 <b>{s['mean']:.2f}</b>/带标注图<br>"
                 f"🧩 类别 <b>{s['classes']}</b>　格式 XML {s['xml']} · TXT {s['txt']}")
+        if s.get('invalid_label'):
+            html += (f"<br><span style='color:{theme.WARN}'>⚠ 无效标注 {s['invalid_label']} 个"
+                     "（未计入实例与空标，详情见日志）</span>")
         if s['has_digit']:
             html += (f"<br><span style='color:{theme.WARN}'>⚠ 含未解析的数字名/纯 id 标注："
                      "加载「类别名列表」后可回译为中文</span>")
@@ -1046,6 +1090,8 @@ class DatasetModule:
         if img is None:
             self.log(f"无法读取图片：{s['img']}")
             self.preview_name_label.setText(f"无法读取：{s['img'].name}")
+            self.preview_label.clear_image()
+            self._pv_objs = []
             return
         # 尺寸回填
         if row < self.table.rowCount():
@@ -1056,6 +1102,9 @@ class DatasetModule:
         self.preview_label.set_image(img, reset_view=False)
         self.preview_label.set_objects(objs, highlight=self._highlight_name())
         self._refocus()
+        if s.get('label_error'):
+            self.preview_name_label.setText(f"{s['img']}\n⚠ {s['label_error']}")
+            return
         # 在文件名旁标出本次聚焦的类别与框数，方便核对
         if self._filter_name:
             nb = len(self._target_boxes())

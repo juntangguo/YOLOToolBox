@@ -203,6 +203,9 @@ class VideoPlayerThread(QThread):
             while self._pause_flag and self._run_flag:
                 time.sleep(0.1)
                 continue
+
+            if not self._run_flag:
+                break
             
             # 设置当前播放位置
             cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
@@ -259,16 +262,22 @@ class InferenceWorker(QThread):
 
     def run(self):
         try:
+            if self.isInterruptionRequested():
+                return
             self.progress.emit(6, "读取图像…")
             img = imread_unicode(self.img_path)
             if img is None:
                 self.failed.emit("图片文件打开失败，请确认文件有效")
                 return
 
+            if self.isInterruptionRequested():
+                return
             self.progress.emit(25, "模型推理中…")
             results = self.model(img, conf=self.conf, iou=self.iou,
                                  agnostic_nms=self.agnostic_nms, verbose=False)
 
+            if self.isInterruptionRequested():
+                return
             self.progress.emit(78, "整理检测结果…")
             annotated_frame = results[0].plot()
             detections = []
@@ -303,7 +312,7 @@ class DetectionModule:
         # 用于存储检测结果
         self.latest_frame = None  # 最新的检测帧（用于保存）
         self.latest_detections = []  # 最新的检测结果数据
-        self.current_file_type = None  # 当前处理的文件类型：'image' 或 'video'
+        self.current_file_type = None  # 'image' / 'video' / 'camera' / 'screen'
         self.agnostic_nms = True  # 跨类别 NMS（图片识别兜底默认，UI 初始化后以复选框为准）
 
         # 文件夹批量识别状态
@@ -314,6 +323,8 @@ class DetectionModule:
         # 后台单图推理状态（配合等待动画 LoadingOverlay）
         self._infer_worker = None        # 正在运行的 InferenceWorker
         self._pending_infer_path = None  # 推理期间的连点请求（切图只记住最新一张）
+        self._stopping = False
+        self._closing = False
         
         # 预加载默认模型（可选，避免第一次卡顿）
         try:
@@ -598,6 +609,9 @@ class DetectionModule:
 
         def _folder_arrow_key(event):
             if self.folder_images and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                if self._stream_busy() or self._closing or self._stopping:
+                    event.accept()
+                    return
                 if event.key() == Qt.Key.Key_Left:
                     self.show_prev_image()
                 else:
@@ -777,6 +791,8 @@ class DetectionModule:
 
     def select_detect_model(self, text):
         """切换模型逻辑"""
+        if self._closing or self._stopping or self._stream_busy() or self._infer_busy_hint():
+            return
         if text == "自定义...":
             fname, _ = QFileDialog.getOpenFileName(self.parent, '选择模型', '.', "YOLO Model (*.pt)")
             if fname:
@@ -856,6 +872,8 @@ class DetectionModule:
         # 实时更新运行中线程的参数
         if self.video_thread and self.video_thread.isRunning():
             self.video_thread.set_params(conf, iou, agnostic_nms=agnostic_nms)
+        if self.video_player_thread and self.video_player_thread.isRunning():
+            self.video_player_thread.set_params(conf, iou, agnostic_nms=agnostic_nms)
 
         # 参数记忆：只写内存不落盘（滑块拖动会高频触发），退出时统一保存
         set_section("detection", {
@@ -892,8 +910,21 @@ class DetectionModule:
             return True
         return False
 
+    def _stream_busy(self):
+        """统一拦截按钮、快捷键或直接调用造成的并发推理。"""
+        return self.is_running or any(
+            thread is not None and thread.isRunning()
+            for thread in (self.video_thread, self.video_player_thread)
+        )
+
+    def _can_start_stream(self):
+        return not (self._closing or self._stopping or self._stream_busy()
+                    or self._infer_busy_hint())
+
     def start_detection(self):
         """根据选择的模式开始识别"""
+        if self._closing or self._stopping or self._stream_busy():
+            return
         mode = self.detect_mode_combo.currentIndex()
         
         if mode == 0:  # 图片识别
@@ -907,6 +938,8 @@ class DetectionModule:
     
     def load_image_folder(self):
         """选择文件夹：列出其中全部图片并自动识别第一张"""
+        if self._closing or self._stopping or self._stream_busy():
+            return
         if self._infer_busy_hint():
             return
         start_dir = "."
@@ -941,6 +974,8 @@ class DetectionModule:
 
     def show_folder_image(self, index):
         """识别并显示文件夹中的第 index 张图片（复用单图识别全流程）"""
+        if self._closing or self._stopping or self._stream_busy():
+            return
         if not self.folder_images or not (0 <= index < len(self.folder_images)):
             return
         if not self.model:
@@ -951,7 +986,7 @@ class DetectionModule:
         self.current_file_type = 'image'
         self.img_list.setCurrentRow(index)
         self._update_folder_nav()
-        self.process_image_file()      # 阻塞推理，结束后显示结果图与结果表
+        self.process_image_file()      # 后台推理，结果通过信号回到主线程
         self.image_label.setFocus()    # 让方向键焦点回到图片区
         self.save_settings()           # 记住当前浏览到第几张（下次从这里继续）
 
@@ -973,6 +1008,8 @@ class DetectionModule:
         )
 
     def open_image(self):
+        if self._closing or self._stopping or self._stream_busy():
+            return
         if self._infer_busy_hint():
             return
         self.stop_detection()
@@ -1017,6 +1054,8 @@ class DetectionModule:
 
     def process_image_file(self):
         """处理当前选择的图片/视频文件（图片改为后台线程推理 + 等待动画）"""
+        if self._closing or self._stopping or self._stream_busy():
+            return
         if not self.current_file:
             QMessageBox.information(self.parent, "提示", "请先选择要识别的文件")
             return
@@ -1041,6 +1080,8 @@ class DetectionModule:
 
     def _start_image_inference(self, path):
         """启动一张图片的后台推理；若上一张仍在推理，只记住最新请求自动续跑"""
+        if self._closing or self._stopping or self._stream_busy():
+            return
         if self._infer_worker is not None:
             if path == getattr(self._infer_worker, 'img_path', None):
                 return
@@ -1061,11 +1102,20 @@ class DetectionModule:
 
         worker = InferenceWorker(self.model, path, conf, iou, self.agnostic_nms)
         self._infer_worker = worker
-        worker.progress.connect(self._on_infer_progress)
-        worker.done.connect(self._on_infer_done)
-        worker.failed.connect(self._on_infer_failed)
-        worker.finished.connect(self._on_infer_thread_finished)
+        # stop() 后 Qt 队列里仍可能有旧信号；按线程身份过滤，避免污染新会话。
+        worker.progress.connect(lambda pct, stage: self._on_infer_progress(pct, stage)
+                                if self._accept_infer_result(worker) else None)
+        worker.done.connect(lambda frame, detections: self._on_infer_done(frame, detections)
+                            if self._accept_infer_result(worker) else None)
+        worker.failed.connect(lambda msg: self._on_infer_failed(msg)
+                              if self._accept_infer_result(worker) else None)
+        worker.finished.connect(lambda: self._on_infer_thread_finished(worker))
+        self._set_ui_running(False)
         worker.start()
+
+    def _accept_infer_result(self, worker):
+        return (worker is self._infer_worker and not self._closing
+                and not self._stopping)
 
     def _on_infer_progress(self, pct, stage):
         self.loading_overlay.set_target(pct, stage)
@@ -1083,20 +1133,24 @@ class DetectionModule:
         self.image_label.clear_image()
         self.image_label.setText(msg)
 
-    def _on_infer_thread_finished(self):
+    def _on_infer_thread_finished(self, worker):
         """线程收尾：清理引用；有排队请求则自动续跑，否则关闭遮罩"""
-        worker, self._infer_worker = self._infer_worker, None
-        if worker:
-            worker.deleteLater()
+        if worker is not self._infer_worker:
+            return
+        self._infer_worker = None
+        worker.deleteLater()
+        if self._closing or self._stopping:
+            self._pending_infer_path = None
         if self._pending_infer_path:
             path, self._pending_infer_path = self._pending_infer_path, None
             self._start_image_inference(path)
         else:
             self.loading_overlay.finish_loading()
+            self._set_ui_running(False)
 
     def open_video(self, fname):
         """打开并处理视频文件"""
-        if self._infer_busy_hint():
+        if not self._can_start_stream():
             return
         # 确保模型已加载
         if not self.model:
@@ -1130,8 +1184,10 @@ class DetectionModule:
         self.video_player_thread.set_speed(speed_value)
         
         # 连接信号
-        self.video_player_thread.change_pixmap_signal.connect(self.update_frame)
-        self.video_player_thread.playback_finished_signal.connect(self.video_playback_finished)
+        thread = self.video_player_thread
+        thread.change_pixmap_signal.connect(
+            lambda frame, detections: self._on_stream_frame(thread, 'video', frame, detections))
+        thread.finished.connect(lambda: self.video_playback_finished(thread))
         
         # 启动线程
         self.video_player_thread.start()
@@ -1139,8 +1195,12 @@ class DetectionModule:
         # 显示视频控制按钮
         self.show_video_controls(True)
     
-    def video_playback_finished(self):
+    def video_playback_finished(self, thread):
         """视频播放完成后的处理"""
+        if thread is not self.video_player_thread:
+            return
+        self.video_player_thread = None
+        thread.deleteLater()
         # 隐藏视频控制按钮
         self.show_video_controls(False)
         
@@ -1151,7 +1211,8 @@ class DetectionModule:
 
     def _start_video_thread(self, source_type):
         """启动视频线程的通用方法"""
-        self.stop_detection()
+        if not self._can_start_stream():
+            return
         
         # 确保模型已加载
         if self.model is None:
@@ -1172,7 +1233,9 @@ class DetectionModule:
         self.video_thread.set_params(self.conf_slider.value() / 100.0,
                                   self.iou_slider.value() / 100.0,
                                   agnostic_nms=self.agnostic_nms_check.isChecked())
-        self.video_thread.change_pixmap_signal.connect(self.update_frame)
+        thread = self.video_thread
+        thread.change_pixmap_signal.connect(
+            lambda frame, detections: self._on_stream_frame(thread, source_type, frame, detections))
         self.video_thread.start()
 
     def start_camera(self):
@@ -1181,7 +1244,14 @@ class DetectionModule:
     def start_screen(self):
         self._start_video_thread('screen')
 
-    def update_frame(self, cv_img, detections):
+    def _on_stream_frame(self, thread, source_type, cv_img, detections):
+        active = self.video_player_thread if source_type == 'video' else self.video_thread
+        if (thread is not active or self._closing or self._stopping
+                or not self.is_running):
+            return
+        self.update_frame(cv_img, detections, source_type)
+
+    def update_frame(self, cv_img, detections, source_type=None):
         if cv_img is None or not cv_img.size: return
         # 视频流：保持用户当前的缩放/平移状态，避免每帧 fit 覆盖用户的视图
         self.image_label.set_image(cv_img, detections=detections, reset_view=False)
@@ -1190,27 +1260,37 @@ class DetectionModule:
         # 更新最新检测结果
         self.latest_frame = cv_img
         self.latest_detections = detections
-        # 如果是视频模式，设置文件类型
-        if hasattr(self, 'video_player_thread') and self.video_player_thread and self.video_player_thread.isRunning():
-            self.current_file_type = 'video'
+        self.current_file_type = source_type or (
+            'video' if self.video_player_thread is not None
+            else getattr(self.video_thread, 'source_type', 'image'))
         # 启用保存按钮
         self._update_save_button_state()
 
-    def stop_detection(self):
-        # 停止视频播放线程
-        if self.video_player_thread and self.video_player_thread.isRunning():
-            self.video_player_thread.stop()
-            self.video_player_thread.wait()
-            self.video_player_thread = None
-            # 隐藏视频控制按钮
+    def stop_detection(self, closing=False):
+        """停止所有推理并等待线程结束；关闭期间永久禁止新任务。"""
+        self._closing = self._closing or closing
+        if self._stopping:
+            return
+        self._stopping = True
+        self._pending_infer_path = None
+        # 先移除活动身份，再等待；旧信号即使稍后送达也不会启动下一张。
+        worker, self._infer_worker = self._infer_worker, None
+        streams = (self.video_player_thread, self.video_thread)
+        self.video_player_thread = self.video_thread = None
+        try:
+            if worker is not None:
+                worker.requestInterruption()
+                worker.wait()
+                worker.deleteLater()
+            for thread in streams:
+                if thread is not None:
+                    thread.stop()
+                    thread.deleteLater()
+        finally:
+            self._stopping = False
+            self.loading_overlay.finish_loading()
             self.show_video_controls(False)
-        # 停止普通视频线程
-        if self.video_thread and self.video_thread.isRunning():
-            self.video_thread.stop()
-            self.video_thread = None
-        
-        # 更新UI状态
-        self._set_ui_running(False)
+            self._set_ui_running(False)
 
     def on_detect_mode_changed(self, index):
         """当识别模式改变时，控制输入源设置的可见性"""
@@ -1223,17 +1303,20 @@ class DetectionModule:
     def _set_ui_running(self, is_running):
         """统一管理按钮状态"""
         self.is_running = is_running
-        self.btn_select_file.setEnabled(not is_running)
-        self.btn_select_folder.setEnabled(not is_running)
+        image_busy = self._infer_worker is not None
+        ready = not (is_running or image_busy or self._closing or self._stopping)
+        self.btn_select_file.setEnabled(ready)
+        self.btn_select_folder.setEnabled(ready)
         # 文件夹翻页/列表交互运行时禁用，避免与摄像头/视频线程并发
-        self.btn_prev_img.setEnabled(not is_running and self.folder_index > 0)
-        self.btn_next_img.setEnabled(not is_running and 0 <= self.folder_index < len(self.folder_images) - 1)
-        self.img_list.setEnabled(not is_running)
-        self.btn_start.setEnabled(not is_running)
-        self.detect_mode_combo.setEnabled(not is_running)
-        self.monitor_combo.setEnabled(not is_running) # 运行时锁定屏幕选择
-        self.btn_stop.setEnabled(is_running)
-        self.det_model_combo.setEnabled(not is_running)
+        browse = not (is_running or self._closing or self._stopping)
+        self.btn_prev_img.setEnabled(browse and self.folder_index > 0)
+        self.btn_next_img.setEnabled(browse and 0 <= self.folder_index < len(self.folder_images) - 1)
+        self.img_list.setEnabled(browse)
+        self.btn_start.setEnabled(ready)
+        self.detect_mode_combo.setEnabled(ready)
+        self.monitor_combo.setEnabled(ready)
+        self.btn_stop.setEnabled(not self._closing and (is_running or image_busy))
+        self.det_model_combo.setEnabled(ready)
         
     def _update_save_button_state(self):
         """更新保存按钮状态"""
@@ -1288,6 +1371,8 @@ class DetectionModule:
             self._save_image_result()
         elif self.current_file_type == 'video':
             self._save_video_result()
+        elif self.current_file_type in ('camera', 'screen'):
+            self._save_video_current_frame()
         else:
             QMessageBox.information(self.parent, "提示", "当前模式不支持保存结果")
     
@@ -1312,7 +1397,8 @@ class DetectionModule:
         # 保存图片
         try:
             # 直接保存BGR格式，因为OpenCV默认使用BGR
-            imwrite_unicode(save_path, self.latest_frame)
+            if not imwrite_unicode(save_path, self.latest_frame):
+                raise OSError(f"无法写入图片，请检查保存路径及写入权限：{save_path}")
             
             # 如果有检测结果，保存为JSON文件
             if self.latest_detections:
@@ -1367,7 +1453,8 @@ class DetectionModule:
         
         try:
             # 保存图片
-            imwrite_unicode(save_path, self.latest_frame)
+            if not imwrite_unicode(save_path, self.latest_frame):
+                raise OSError(f"无法写入图片，请检查保存路径及写入权限：{save_path}")
             
             # 如果有检测结果，保存为JSON文件
             if self.latest_detections:

@@ -10,6 +10,7 @@ from PyQt6.QtGui import QColor, QFont, QPalette
 # 导入自定义模块
 from core.detection import DetectionModule
 from core.annotation import AnnotationModule
+from core.segmentation import SegmentationModule
 from core.dataset import DatasetModule
 from core.utils import ensure_ultralytics_assets
 from core import theme
@@ -35,6 +36,7 @@ class YoloSystem(QMainWindow):
         # 初始化模块
         self.detection_module = None
         self.annotation_module = None
+        self.segmentation_module = None
         self.dataset_module = None
 
         # 主容器
@@ -50,10 +52,12 @@ class YoloSystem(QMainWindow):
         # 添加标签页
         self.tab_detect = QWidget()
         self.tab_annotate = QWidget()
+        self.tab_segment = QWidget()
         self.tab_dataset = QWidget()
 
         self.tabs.addTab(self.tab_detect, "智能识别")
         self.tabs.addTab(self.tab_annotate, "数据集标注")
+        self.tabs.addTab(self.tab_segment, "分割标注")
         self.tabs.addTab(self.tab_dataset, "数据集管理")
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
@@ -70,12 +74,16 @@ class YoloSystem(QMainWindow):
         QTimer.singleShot(0, lambda: self._refit_tab_view(index))
 
     def _refit_tab_view(self, index):
-        """按当前页面补做视图适配（0=智能识别, 1=数据集标注, 2=数据集管理）"""
+        """按当前页面补做视图适配（0=智能识别, 1=数据集标注, 2=分割标注, 3=数据集管理）"""
         if index == 1:
             m = self.annotation_module
             if m is not None and hasattr(m, 'refit_view_if_auto'):
                 m.refit_view_if_auto()
         elif index == 2:
+            m = self.segmentation_module
+            if m is not None and hasattr(m, 'refit_view_if_auto'):
+                m.refit_view_if_auto()
+        elif index == 3:
             m = self.dataset_module
             label = getattr(m, 'preview_label', None) if m is not None else None
             if label is not None and hasattr(label, 'reapply_auto_view'):
@@ -94,6 +102,10 @@ class YoloSystem(QMainWindow):
         self.annotation_module = AnnotationModule(self)
         self.annotation_module.init_ui(self.tab_annotate)
 
+        # 初始化分割标注模块
+        self.segmentation_module = SegmentationModule(self)
+        self.segmentation_module.init_ui(self.tab_segment)
+
         # 初始化数据集管理模块
         self.dataset_module = DatasetModule(self)
         self.dataset_module.init_ui(self.tab_dataset)
@@ -103,6 +115,10 @@ class YoloSystem(QMainWindow):
         # 先处理编辑成果；取消或保存失败时保留整个窗口及其运行状态。
         if (self.annotation_module is not None
                 and not self.annotation_module.check_unsaved_changes()):
+            event.ignore()
+            return
+        if (self.segmentation_module is not None
+                and not self.segmentation_module.check_unsaved_changes()):
             event.ignore()
             return
 
@@ -115,7 +131,7 @@ class YoloSystem(QMainWindow):
             self.dataset_module.stop()
 
         # 保存各页参数（下次启动自动恢复）
-        for module in (self.detection_module, self.annotation_module):
+        for module in (self.detection_module, self.annotation_module, self.segmentation_module):
             if module is not None and hasattr(module, 'save_settings'):
                 try:
                     module.save_settings()

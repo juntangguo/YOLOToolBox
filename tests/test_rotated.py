@@ -1,4 +1,5 @@
 import copy
+import json
 import math
 import unittest
 from pathlib import Path
@@ -15,9 +16,10 @@ from PyQt6.QtWidgets import QInputDialog, QMessageBox, QWidget
 from core.history import UndoHistory
 from core.rotated import (
     ROTATE_LARGE, ROTATE_SMALL, RotatedModule,
-    box_corners, box_from_corners, build_obb_lines, constrain_rotated_box,
+    box_corners, box_from_corners, build_obb_payload, constrain_rotated_box,
     handle_local_points, local_to_world, normalize_angle, point_in_box,
     read_obb_annotations, read_obb_objects, resize_rotated_box, rotated_corners,
+    write_obb_json,
 )
 from core.dataset import LabelFormatError
 
@@ -160,62 +162,161 @@ class ObbFileTests(unittest.TestCase):
         self.root = Path(self.context.__enter__())
         self.addCleanup(self.context.__exit__, None, None, None)
 
+    def write_json(self, name, payload):
+        path = self.root / name
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        return path
+
     def test_build_and_read_roundtrip(self):
         boxes = [{'class_id': 0, 'class_name': 'cat', 'cx': 50, 'cy': 40, 'w': 20,
                   'h': 10, 'angle': 30},
                  {'class_id': 1, 'class_name': 'dog', 'cx': 20, 'cy': 30, 'w': 10,
                   'h': 10, 'angle': -45}]
-        lines = build_obb_lines(boxes, 100, 100, ['cat', 'dog'])
-        self.assertEqual(len(lines), 2)
-        for line in lines:
-            parts = line.split()
-            self.assertEqual(len(parts), 9)
-            self.assertTrue(all(0.0 <= float(v) <= 1.0 for v in parts[1:]))
-        path = self.root / '001.txt'
-        path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        path = self.root / '001.json'
+        img_path = self.root / '001.png'
+        write_obb_json(path, boxes, img_path, 100, 100)
+        data = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(data['imageWidth'], 100)
+        self.assertEqual(data['imageHeight'], 100)
+        self.assertEqual(data['imagePath'], '001.png')
+        self.assertIsNone(data['imageData'])
+        self.assertEqual(len(data['shapes']), 2)
+        for original, shape in zip(boxes, data['shapes']):
+            self.assertEqual(shape['shape_type'], 'rotation')
+            self.assertEqual(shape['label'], original['class_name'])
+            self.assertEqual(len(shape['points']), 4)
+            self.assertIsNone(shape['score'])
+            self.assertIsNone(shape['group_id'])
+            self.assertEqual(shape['flags'], {})
+            self.assertEqual(shape['attributes'], {})
+            self.assertFalse(shape['difficult'])
+            # X-AnyLabeling direction：p0 -> p1 方向角（弧度，0～2π）
+            expected = math.radians(original['angle']) % (2 * math.pi)
+            self.assertAlmostEqual(shape['direction'], expected, places=4)
+            for x, y in shape['points']:
+                self.assertGreaterEqual(x, 0)
+                self.assertLessEqual(x, 100)
+                self.assertGreaterEqual(y, 0)
+                self.assertLessEqual(y, 100)
+
         rows = read_obb_annotations(path)
-        self.assertEqual([cid for cid, _ in rows], [0, 1])
+        self.assertEqual([r['label'] for r in rows], ['cat', 'dog'])
+        self.assertEqual(len(rows[0]['corners']), 4)
         loaded = read_obb_objects(path, 100, 100, ['cat', 'dog'])
         for original, got in zip(boxes, loaded):
             self.assertEqual(got['class_name'], original['class_name'])
-            self.assertAlmostEqual(got['cx'], original['cx'], places=2)
-            self.assertAlmostEqual(got['cy'], original['cy'], places=2)
-            self.assertAlmostEqual(got['w'], original['w'], places=2)
-            self.assertAlmostEqual(got['h'], original['h'], places=2)
+            self.assertEqual(got['class_id'], original['class_id'])
+            self.assertAlmostEqual(got['cx'], original['cx'], places=3)
+            self.assertAlmostEqual(got['cy'], original['cy'], places=3)
+            self.assertAlmostEqual(got['w'], original['w'], places=3)
+            self.assertAlmostEqual(got['h'], original['h'], places=3)
             self.assertAlmostEqual(got['angle'], original['angle'], places=2)
-        # 没有类别表时用 类#id 占位
-        unnamed = read_obb_objects(path, 100, 100)
-        self.assertEqual(unnamed[0]['class_name'], '类#0')
+        # 没有类别表时类别名仍从 JSON label 保留，class_id 为 -1
+        no_classes = read_obb_objects(path, 100, 100)
+        self.assertEqual(no_classes[0]['class_name'], 'cat')
+        self.assertEqual(no_classes[0]['class_id'], -1)
 
-    def test_read_rejects_non_obb_content(self):
+    def test_read_xanylabeling_example_and_preserve_metadata(self):
+        example = {
+            'version': '2.3.5', 'flags': {'source': 'xany'},
+            'shapes': [{
+                'direction': 6.153185307179589, 'label': 'nikuai', 'score': 0.91,
+                'points': [[10, 10], [50, 10], [50, 30], [10, 30]],
+                'group_id': 3, 'description': '备注', 'difficult': True,
+                'shape_type': 'rotation', 'flags': {'occluded': True},
+                'attributes': {'color': 'red'},
+            }],
+            'imagePath': '001.png', 'imageData': None,
+            'imageHeight': 100, 'imageWidth': 100,
+        }
+        path = self.write_json('example.json', example)
+        rows = read_obb_annotations(path)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['label'], 'nikuai')
+        self.assertEqual(row['group_id'], 3)
+        self.assertEqual(row['description'], '备注')
+        self.assertTrue(row['difficult'])
+        self.assertEqual(row['shape_flags'], {'occluded': True})
+        self.assertEqual(row['attributes'], {'color': 'red'})
+
+        loaded = read_obb_objects(path, 100, 100, ['nikuai'])
+        self.assertEqual(loaded[0]['class_id'], 0)
+        self.assertAlmostEqual(loaded[0]['cx'], 30)
+        self.assertAlmostEqual(loaded[0]['cy'], 20)
+        self.assertAlmostEqual(loaded[0]['w'], 40)
+        self.assertAlmostEqual(loaded[0]['h'], 20)
+        self.assertAlmostEqual(loaded[0]['angle'], 0)
+        # 再保存仍保留这些附加字段
+        out = self.root / 'out.json'
+        write_obb_json(out, loaded, self.root / '001.png', 100, 100)
+        shape = json.loads(out.read_text(encoding='utf-8'))['shapes'][0]
+        self.assertEqual(shape['label'], 'nikuai')
+        self.assertEqual(shape['group_id'], 3)
+        self.assertEqual(shape['description'], '备注')
+        self.assertTrue(shape['difficult'])
+        self.assertEqual(shape['flags'], {'occluded': True})
+        self.assertEqual(shape['attributes'], {'color': 'red'})
+        self.assertEqual(shape['score'], 0.91)
+
+    def test_read_rejects_non_rotation_content(self):
+        base = {'label': 'cat', 'shape_type': 'rotation',
+                'points': [[10, 10], [30, 10], [30, 30], [10, 30]]}
         bad_cases = {
-            '5col': '0 0.5 0.5 0.2 0.2\n',
-            'nonnumeric': '0 a 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n',
-            'out_of_range': '0 0.4 0.4 1.6 0.4 0.6 0.6 0.4 0.6\n',
-            'zero_area': '0 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5\n',
-            'bad_class': '-1 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n',
-            'float_class': '0.5 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n',
+            'not_json': '{ bad json',
+            'not_dict': '[]',
+            'no_shapes': json.dumps({'version': '2.4.0'}),
+            'shapes_not_list': json.dumps({'shapes': {}}),
+            'shape_not_dict': json.dumps({'shapes': ['x']}),
+            'polygon': json.dumps({'shapes': [
+                {'label': 'cat', 'shape_type': 'polygon', 'points': [[10, 10], [30, 10], [30, 30]]}]}),
+            'rectangle': json.dumps({'shapes': [
+                {'label': 'cat', 'shape_type': 'rectangle', 'points': [[10, 10], [30, 30]]}]}),
+            'missing_type': json.dumps({'shapes': [
+                {'label': 'cat', 'points': base['points']}]}),
+            'missing_label': json.dumps({'shapes': [
+                {**base, 'label': '  '}]}),
+            'three_points': json.dumps({'shapes': [
+                {**base, 'points': [[10, 10], [30, 10], [30, 30]]}]}),
+            'five_points': json.dumps({'shapes': [
+                {**base, 'points': [[10, 10], [30, 10], [30, 30], [10, 30], [12, 12]]}]}),
+            'bad_point': json.dumps({'shapes': [
+                {**base, 'points': [[10], [30, 10], [30, 30], [10, 30]]}]}),
+            'nonnumeric': json.dumps({'shapes': [
+                {**base, 'points': [['a', 10], [30, 10], [30, 30], [10, 30]]}]}),
+            'nan': json.dumps({'shapes': [
+                {**base, 'points': [['NaN', 10], [30, 10], [30, 30], [10, 30]]}]}),
+            'zero_area': json.dumps({'shapes': [
+                {**base, 'points': [[10, 10], [10, 10], [10, 10], [10, 10]]}]}),
+            'not_rectangle': json.dumps({'shapes': [
+                {**base, 'points': [[10, 10], [30, 10], [35, 30], [10, 30]]}]}),
         }
         for name, text in bad_cases.items():
-            path = self.root / f'{name}.txt'
+            path = self.root / f'{name}.json'
             path.write_text(text, encoding='utf-8')
             with self.subTest(name=name), self.assertRaises(LabelFormatError):
                 read_obb_annotations(path)
-        # 空文件 / 注释行是合法的空标注
-        empty = self.root / 'empty.txt'
-        empty.write_text('# comment\n\n', encoding='utf-8')
+        # 空 shapes 是合法的空标注
+        empty = self.write_json('empty.json', {'shapes': []})
         self.assertEqual(read_obb_annotations(empty), [])
+        self.assertEqual(read_obb_objects(empty, 100, 100), [])
 
-    def test_build_rejects_unknown_class_and_invalid_box(self):
+    def test_build_rejects_invalid_box(self):
+        good = {'class_id': 0, 'class_name': 'cat', 'cx': 50, 'cy': 50,
+                'w': 20, 'h': 20, 'angle': 0}
         with self.assertRaises(ValueError):
-            build_obb_lines([{'class_id': 5, 'class_name': 'unknown', 'cx': 50, 'cy': 50,
-                              'w': 20, 'h': 20, 'angle': 0}], 100, 100, ['cat'])
+            build_obb_payload([{**good, 'class_name': '  '}], 'a.png', 'a.json', 100, 100)
         with self.assertRaises(ValueError):
-            build_obb_lines([{'class_id': 0, 'class_name': 'cat', 'cx': 50, 'cy': 50,
-                              'w': 0, 'h': 20, 'angle': 0}], 100, 100, ['cat'])
+            build_obb_payload([{**good, 'w': 0}], 'a.png', 'a.json', 100, 100)
         with self.assertRaises(ValueError):
-            build_obb_lines([{'class_id': 0, 'class_name': 'cat', 'cx': 50, 'cy': 50,
-                              'w': 20, 'h': 20, 'angle': 0}], 0, 100, ['cat'])
+            build_obb_payload([good], 'a.png', 'a.json', 0, 100)
+        with self.assertRaises(ValueError):
+            build_obb_payload([{**good, 'cx': float('nan')}], 'a.png', 'a.json', 100, 100)
+        # 不在类别表里的 label 依然可写入（JSON 直接记录类别名）
+        payload = build_obb_payload([{**good, 'class_name': 'new_class'}],
+                                    'images/a.png', 'labels/a.json', 100, 100)
+        self.assertEqual(payload['shapes'][0]['label'], 'new_class')
+        self.assertEqual(payload['imagePath'], '../images/a.png')
 
 
 class RotatedModuleTests(unittest.TestCase):
@@ -237,8 +338,8 @@ class RotatedModuleTests(unittest.TestCase):
 
     # ---- helpers ----
 
-    def make_dataset(self, name='dataset', obb_text=None, classes=('cat', 'dog'),
-                     layout='flat'):
+    def make_dataset(self, name='dataset', obb_boxes=None, obb_raw=None,
+                     classes=('cat', 'dog'), layout='flat'):
         folder = self.root / name
         if layout == 'ultralytics':
             images = folder / 'images' / 'train'
@@ -252,8 +353,10 @@ class RotatedModuleTests(unittest.TestCase):
         image_bytes = cv2.imencode('.png', np.zeros((100, 100, 3), np.uint8))[1].tobytes()
         (images / '001.png').write_bytes(image_bytes)
         (images / '002.png').write_bytes(image_bytes)
-        if obb_text is not None:
-            (labels / '001.txt').write_text(obb_text, encoding='utf-8')
+        if obb_boxes is not None:
+            write_obb_json(labels / '001.json', obb_boxes, images / '001.png', 100, 100)
+        if obb_raw is not None:
+            (labels / '001.json').write_text(obb_raw, encoding='utf-8')
         if classes:
             cls_file = self.root / f'{name}_classes.txt'
             cls_file.write_text('\n'.join(classes) + '\n', encoding='utf-8')
@@ -263,6 +366,10 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertTrue(self.module.load_image_data(0))
         self.screen(0, 0)
         return folder
+
+    @staticmethod
+    def cat_box(cx=50, cy=50, w=20, h=20, angle=0, name='cat'):
+        return {'class_name': name, 'cx': cx, 'cy': cy, 'w': w, 'h': h, 'angle': angle}
 
     def screen(self, x=0, y=0):
         """固定 1:1 视图，把图像坐标直接当屏幕坐标使用。"""
@@ -282,7 +389,7 @@ class RotatedModuleTests(unittest.TestCase):
     # ---- tests ----
 
     def test_draw_then_rotate_shortcuts_and_c_double_semantics(self):
-        self.make_dataset(obb_text=None)
+        self.make_dataset()
         module = self.module
         self.assertEqual(module.classes, ['cat', 'dog'])
         self.assertEqual(module.boxes, [])
@@ -353,7 +460,7 @@ class RotatedModuleTests(unittest.TestCase):
             self.assertLessEqual(y, 100 + 1e-6)
 
     def test_draw_ignored_while_rotate_keys_and_tiny_box(self):
-        self.make_dataset(obb_text=None)
+        self.make_dataset()
         module = self.module
         module.set_active_class('dog')
         module.enable_draw_box(True)
@@ -371,8 +478,8 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertTrue(module.drawing)  # 仍在绘制模式，可以继续拖
 
     def test_undo_covers_draw_rotate_move_delete_class_clear_and_ctrl_z(self):
-        existing = '0 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n'
-        folder = self.make_dataset(obb_text=existing)
+        existing = [self.cat_box()]
+        folder = self.make_dataset(obb_boxes=existing)
         module = self.module
         self.assertEqual(len(module.boxes), 1)
         self.assertAlmostEqual(module.boxes[0]['cx'], 50)
@@ -440,8 +547,8 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertIn('没有可撤销', module.status_label.text())
 
     def test_move_without_change_does_not_push_undo(self):
-        existing = '0 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n'
-        self.make_dataset(obb_text=existing)
+        existing = [self.cat_box()]
+        self.make_dataset(obb_boxes=existing)
         module = self.module
         self.screen(0, 0)
         module.on_mouse_press(FakeMouse(50, 50))
@@ -450,7 +557,7 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertFalse(module.is_modified)
 
     def test_save_roundtrip_and_ultralytics_layout(self):
-        folder = self.make_dataset(obb_text=None, layout='ultralytics')
+        folder = self.make_dataset(layout='ultralytics')
         module = self.module
         module.set_active_class('cat')
         self.drag_draw(10, 20, 50, 60)
@@ -458,21 +565,30 @@ class RotatedModuleTests(unittest.TestCase):
         module.rotate_selected(30)
         self.assertTrue(module.save_annotation())
         self.assertFalse(module.is_modified)
-        label_path = folder / 'labels' / 'train' / '001.txt'
+        label_path = folder / 'labels' / 'train' / '001.json'
         self.assertTrue(label_path.is_file())
-        self.assertFalse((folder / 'images' / 'train' / '001.txt').exists())
-        lines = label_path.read_text(encoding='utf-8').splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(len(lines[0].split()), 9)
+        self.assertFalse((folder / 'images' / 'train' / '001.json').exists())
+        payload = json.loads(label_path.read_text(encoding='utf-8'))
+        self.assertEqual(payload['imagePath'], '../../images/train/001.png')
+        self.assertEqual(payload['imageWidth'], 100)
+        self.assertEqual(payload['imageHeight'], 100)
+        self.assertEqual(len(payload['shapes']), 1)
+        shape = payload['shapes'][0]
+        self.assertEqual(shape['shape_type'], 'rotation')
+        self.assertEqual(shape['label'], 'cat')
+        self.assertEqual(len(shape['points']), 4)
         reloaded = read_obb_objects(label_path, 100, 100, ['cat', 'dog'])[0]
-        self.assertAlmostEqual(reloaded['angle'], 30, places=3)
-        self.assertAlmostEqual(reloaded['cx'], 30, places=3)
-        self.assertAlmostEqual(reloaded['cy'], 40, places=3)
+        self.assertAlmostEqual(reloaded['angle'], 30, places=2)
+        self.assertAlmostEqual(reloaded['cx'], 30, places=2)
+        self.assertAlmostEqual(reloaded['cy'], 40, places=2)
         self.assertEqual(reloaded['class_name'], 'cat')
+        # 保存后列表计数同步
+        self.assertEqual(module.image_list_data[0]['annot_count'], 1)
+        self.assertTrue(module.image_list_data[0]['has_annotation'])
 
     def test_change_class_via_double_click(self):
-        existing = '0 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n'
-        self.make_dataset(obb_text=existing)
+        existing = [self.cat_box()]
+        self.make_dataset(obb_boxes=existing)
         module = self.module
         self.screen(0, 0)
         with patch.object(QInputDialog, 'getItem', return_value=('dog', True)) as dialog:
@@ -484,16 +600,35 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertEqual(module.boxes[0]['class_name'], 'cat')
 
     def test_bad_label_file_blocks_save_and_keeps_original(self):
-        bad = '0 0.5 0.5 0.2 0.2\n'
-        folder = self.make_dataset(obb_text=bad)
+        bad = json.dumps({'shapes': [{'label': 'cat', 'shape_type': 'polygon',
+                                      'points': [[10, 10], [30, 10], [30, 30]]}]})
+        folder = self.make_dataset(obb_raw=bad)
         module = self.module
         self.assertIsNotNone(module._label_load_error)
+        self.assertIn('rotation', module._label_load_error)
         self.assertEqual(module.boxes, [])
         self.assertFalse(module.btn_save_annot.isEnabled())
         # 即使外部强行调用保存也会被拒绝，文件内容保持原样
         self.assertFalse(module.save_annotation())
-        self.assertEqual((folder / '001.txt').read_text(encoding='utf-8'), bad)
+        self.assertEqual((folder / '001.json').read_text(encoding='utf-8'), bad)
         self.warning.assert_called()
+
+    def test_json_labels_populate_classes_without_classes_file(self):
+        folder = self.make_dataset(obb_boxes=[self.cat_box(), self.cat_box(20, 20, 10, 10, 0, 'dog')],
+                                   classes=None)
+        module = self.module
+        self.assertIn('cat', module.classes)
+        self.assertIn('dog', module.classes)
+        self.assertEqual([b['class_name'] for b in module.boxes], ['cat', 'dog'])
+        self.assertEqual(module.boxes[1]['class_id'], module.classes.index('dog'))
+        self.assertTrue(all(b['class_id'] >= 0 for b in module.boxes))
+        # 无类别文件也能直接保存 JSON
+        module.selected_box_index = 0
+        module.rotate_selected(10)
+        self.assertTrue(module.save_annotation())
+        payload = json.loads((folder / '001.json').read_text(encoding='utf-8'))
+        self.assertEqual([s['label'] for s in payload['shapes']], ['cat', 'dog'])
+        self.assertAlmostEqual(payload['shapes'][0]['direction'], math.radians(10), places=4)
 
 
 if __name__ == '__main__':

@@ -108,13 +108,13 @@ README = r"""YOLO 工作台 — 使用说明（文件夹版）
   Ctrl+左键在边上插点，Delete 删点或删块，Ctrl+S 保存同名 .json（shape_type=polygon）。
   左侧「模型预测」选择 .pt 后把预测多边形写入 JSON；Ctrl+Z 撤销上一步
   （Backspace 仍用于撤销绘制中的上一个顶点）。
-旋转框标注：YOLO OBB 旋转框，W 拖出初始框，Esc 取消选中；左键点选后拖动移动，
-  拖 8 个手柄缩放，双击改类别，Delete 删除，Ctrl+S 保存 9 列 OBB .txt。
+旋转框标注：X-AnyLabeling 旋转框（rotation），W 拖出初始框，Esc 取消选中；左键点选后拖动移动，
+  拖 8 个手柄缩放，双击改类别，Delete 删除，Ctrl+S 保存同名 .json（旋转框 JSON）。
   旋转快捷键（先点选旋转框，小幅度 1°、大幅度 5°）：
   Z 逆时针 5°（大幅），X 逆时针 1°（小幅），C 顺时针 1°（小幅），V 顺时针 5°（大幅）；
   选中框时 C 为顺时针旋转 1°，未选中框时 C 仍为十字线开关（H 始终可开关十字线）；
   Ctrl+Z 撤销上一步。
-  本页只读写 9 列 OBB TXT，5 列检测 TXT 会被判为无效并禁止保存。
+  本页只读写 X-AnyLabeling rotation JSON；遇到 polygon / rectangle 等其它图形会判为无效并禁止保存。
 
 三、数据保护
 图片与标注主名要一致，可同目录存放，也可使用对应的 images / labels 目录。
@@ -161,13 +161,13 @@ ONE_FILE_README = r"""YOLO 工作台 — 使用说明（单文件版）
   Ctrl+左键在边上插点，Delete 删点或删块，Ctrl+S 保存同名 .json（shape_type=polygon）。
   左侧「模型预测」选择 .pt 后把预测多边形写入 JSON；Ctrl+Z 撤销上一步
   （Backspace 仍用于撤销绘制中的上一个顶点）。
-旋转框标注：YOLO OBB 旋转框，W 拖出初始框，Esc 取消选中；左键点选后拖动移动，
-  拖 8 个手柄缩放，双击改类别，Delete 删除，Ctrl+S 保存 9 列 OBB .txt。
+旋转框标注：X-AnyLabeling 旋转框（rotation），W 拖出初始框，Esc 取消选中；左键点选后拖动移动，
+  拖 8 个手柄缩放，双击改类别，Delete 删除，Ctrl+S 保存同名 .json（旋转框 JSON）。
   旋转快捷键（先点选旋转框，小幅度 1°、大幅度 5°）：
   Z 逆时针 5°（大幅），X 逆时针 1°（小幅），C 顺时针 1°（小幅），V 顺时针 5°（大幅）；
   选中框时 C 为顺时针旋转 1°，未选中框时 C 仍为十字线开关（H 始终可开关十字线）；
   Ctrl+Z 撤销上一步。
-  本页只读写 9 列 OBB TXT，5 列检测 TXT 会被判为无效并禁止保存。
+  本页只读写 X-AnyLabeling rotation JSON；遇到 polygon / rectangle 等其它图形会判为无效并禁止保存。
 
 三、数据保护
 图片与标注主名要一致，可同目录存放，也可使用对应的 images / labels 目录。

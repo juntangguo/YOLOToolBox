@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""旋转框标注模块 RotatedModule（YOLO OBB 8 点归一化 TXT）
+"""旋转框标注模块 RotatedModule（X-AnyLabeling 旋转框 JSON）
 ================================================================
 独立标签页「旋转框标注」：在「数据集标注」的快捷键与操作习惯基础上，
 支持带角度的旋转框（OBB）：
@@ -16,12 +16,14 @@
   Delete 删除、双击改类别；
 - 撤销：Ctrl+Z 或「撤销」按钮回到上一次动作之前（绘制 / 移动 / 缩放 /
   旋转 / 删除 / 清空 / 改类别，最多 60 步）；
-- 保存格式：YOLO OBB TXT，每行 9 列
-      class_id x1 y1 x2 y2 x3 y3 x4 y4
-  4 个角点按顺时针顺序、归一化到 0～1；与 5 列检测 TXT 互不混用，
-  读到 5 列或其他非法内容会报错并禁止覆盖原文件。
+- 保存格式：X-AnyLabeling 旋转框 JSON（与图片同目录同名 .json）
+      shapes[].shape_type = "rotation"，shapes[].label 为类别名，
+      shapes[].points 为 4 个角点的像素坐标 [[x, y], ...]（顺时针顺序）；
+  只读写 rotation 图形，遇到 polygon / rectangle 等其它类型或损坏 JSON
+  会报错并禁止覆盖原文件。
 """
 import copy
+import json
 import math
 import os
 import tempfile
@@ -45,7 +47,7 @@ from .history import UndoHistory
 
 
 # ===========================================================================
-# 纯函数：旋转框几何与 YOLO OBB 读写（无 GUI 依赖，便于单元测试）
+# 纯函数：旋转框几何与 X-AnyLabeling 旋转框 JSON 读写（无 GUI 依赖，便于单元测试）
 # ===========================================================================
 
 IMG_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'}
@@ -55,6 +57,7 @@ FIT_CACHE_MAX_PIXELS = 8_000_000
 HANDLE_SIZE = 8           # 选中框 8 个缩放手柄的屏幕像素尺寸
 ROTATE_SMALL = 1.0        # 小幅旋转（度）：X 逆时针 / C 顺时针
 ROTATE_LARGE = 5.0        # 大幅旋转（度）：Z 逆时针 / V 顺时针
+XANYLABELING_VERSION = "2.4.0"
 
 
 def normalize_angle(angle):
@@ -213,91 +216,120 @@ def resize_rotated_box(start_box, handle, ix, iy, img_width, img_height, min_siz
         img_width, img_height, min_size)
 
 
-def read_obb_annotations(txt_path):
-    """读取 YOLO OBB TXT -> [(class_id, corners_norm)]。
+def _shape_meta(shape):
+    """保留 X-AnyLabeling 图形上与本工具无关的附加字段，避免保存时丢失。"""
+    flags = shape.get('flags')
+    attributes = shape.get('attributes')
+    description = shape.get('description')
+    return {
+        'group_id': shape.get('group_id'),
+        'description': description if isinstance(description, str) else '',
+        'difficult': bool(shape.get('difficult', False)),
+        'shape_flags': dict(flags) if isinstance(flags, dict) else {},
+        'attributes': dict(attributes) if isinstance(attributes, dict) else {},
+        'score': shape.get('score'),
+    }
 
-    整文件校验：每行必须恰好 9 列（class_id + 4 个角点归一化坐标），
-    类别 ID 为非负整数、坐标为 0～1 有限数值、面积大于 0；
-    否则抛出 ``LabelFormatError``，调用方不得用不完整结果覆盖原文件。
+
+def read_obb_annotations(json_path):
+    """读取 X-AnyLabeling 旋转框 JSON -> 旋转框字典列表。
+
+    只接受 ``shapes`` 中 ``shape_type == "rotation"`` 的图形：
+    ``label`` 为类别名、``points`` 必须恰好是 4 个数值角点且面积大于 0。
+    遇到其他 shape_type、损坏 JSON 或非法角点时抛出 ``LabelFormatError``，
+    调用方不得用不完整结果覆盖原文件。
     """
-    txt_path = Path(txt_path)
+    json_path = Path(json_path)
     try:
-        text = txt_path.read_text(encoding='utf-8-sig')
-    except (OSError, UnicodeError) as exc:
-        raise LabelFormatError(f"无法读取 {txt_path.name}: {exc}") from exc
+        with open(json_path, 'r', encoding='utf-8-sig') as stream:
+            data = json.load(stream)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LabelFormatError(f"X-AnyLabeling JSON 无法解析: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get('shapes'), list):
+        raise LabelFormatError("X-AnyLabeling JSON 缺少 shapes 列表")
+
     rows = []
-    for line_no, line in enumerate(text.splitlines(), 1):
-        s = line.strip()
-        if not s or s.startswith('#'):
-            continue
-        parts = s.split()
-        if len(parts) != 9:
+    for index, shape in enumerate(data['shapes'], 1):
+        if not isinstance(shape, dict):
+            raise LabelFormatError(f"第 {index} 个图形格式无效")
+        label = str(shape.get('label') or '').strip()
+        if not label:
+            raise LabelFormatError(f"第 {index} 个图形缺少 label")
+        shape_type = str(shape.get('shape_type') or '').strip().lower()
+        if shape_type != 'rotation':
             raise LabelFormatError(
-                f"{txt_path.name} 第 {line_no} 行：旋转框标注必须恰好为 9 列"
-                f"（class_id + 4 个角点 x1 y1 x2 y2 x3 y3 x4 y4），当前 {len(parts)} 列")
+                f"第 {index} 个图形是 {shape_type or '未填写 shape_type'}，"
+                f"旋转框标注只支持 shape_type=rotation（旋转框）")
+        raw_points = shape.get('points')
+        if not isinstance(raw_points, (list, tuple)) or len(raw_points) != 4:
+            count = len(raw_points) if isinstance(raw_points, (list, tuple)) else 0
+            raise LabelFormatError(
+                f"第 {index} 个旋转框必须恰好有 4 个角点，当前 {count} 个")
+        points = []
+        for pt in raw_points:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                raise LabelFormatError(f"第 {index} 个旋转框角点格式无效")
+            try:
+                x, y = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError) as exc:
+                raise LabelFormatError(f"第 {index} 个旋转框角点必须为数值") from exc
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise LabelFormatError(f"第 {index} 个旋转框角点必须为有限数值")
+            points.append([x, y])
+        if _polygon_area(points) <= 1e-6:
+            raise LabelFormatError(f"第 {index} 个旋转框面积必须大于 0")
         try:
-            if not parts[0].isascii() or not parts[0].isdigit():
-                raise ValueError("类别 ID 必须是十进制非负整数")
-            cid = int(parts[0])
-            vals = [float(v) for v in parts[1:]]
-            if not all(math.isfinite(v) for v in vals):
-                raise ValueError("角点坐标必须为有限数值")
-            if any(v < -1e-6 or v > 1.0 + 1e-6 for v in vals):
-                raise ValueError("角点归一化坐标必须在 0～1 之间")
-        except (ValueError, OverflowError) as exc:
-            raise LabelFormatError(f"{txt_path.name} 第 {line_no} 行：{exc}") from exc
-        corners = [[max(0.0, min(vals[i], 1.0)), max(0.0, min(vals[i + 1], 1.0))]
-                   for i in (0, 2, 4, 6)]
-        if _polygon_area(corners) <= 1e-12:
-            raise LabelFormatError(f"{txt_path.name} 第 {line_no} 行：旋转框面积必须大于 0")
-        try:
-            box_from_corners(corners)
+            geom = box_from_corners(points)
+            rebuilt = rotated_corners(geom['cx'], geom['cy'], geom['w'], geom['h'], geom['angle'])
         except ValueError as exc:
-            raise LabelFormatError(f"{txt_path.name} 第 {line_no} 行：{exc}") from exc
-        rows.append((cid, corners))
+            raise LabelFormatError(f"第 {index} 个旋转框角点无效: {exc}") from exc
+        # 4 个角点必须构成矩形（相邻边垂直、对边等长），否则不能当旋转框编辑
+        scale = max(1.0, abs(geom['w']), abs(geom['h']))
+        if any(math.hypot(a[0] - b[0], a[1] - b[1]) > max(1e-3, 1e-6 * scale)
+               for a, b in zip(points, rebuilt)):
+            raise LabelFormatError(f"第 {index} 个旋转框的 4 个角点不能构成矩形")
+        rows.append({'label': label, 'corners': points, **_shape_meta(shape)})
     return rows
 
 
-def read_obb_objects(txt_path, img_w, img_h, class_names=None):
-    """读取 YOLO OBB TXT 并换算成像素坐标旋转框列表。"""
+def read_obb_objects(json_path, img_w, img_h, class_names=None):
+    """读取 X-AnyLabeling 旋转框 JSON -> 像素坐标旋转框列表。"""
     if img_w <= 0 or img_h <= 0:
         raise LabelFormatError("图片宽高必须大于 0")
     W, H = float(img_w), float(img_h)
     boxes = []
-    for cid, corners in read_obb_annotations(txt_path):
-        points = [[x * W, y * H] for x, y in corners]
+    name = Path(json_path).name
+    for index, row in enumerate(read_obb_annotations(json_path), 1):
+        label = row['label']
+        points = [[max(0.0, min(x, W)), max(0.0, min(y, H))] for x, y in row['corners']]
+        if _polygon_area(points) <= 1e-6:
+            raise LabelFormatError(f"{name} 第 {index} 个旋转框夹回图内后面积必须大于 0")
         try:
             geom = box_from_corners(points)
         except ValueError as exc:
-            raise LabelFormatError(f"{Path(txt_path).name}: {exc}") from exc
-        if class_names is not None and 0 <= cid < len(class_names):
-            name = class_names[cid]
+            raise LabelFormatError(f"{name} 第 {index} 个旋转框: {exc}") from exc
+        if class_names and label in class_names:
+            cid = class_names.index(label)
         else:
-            name = f"类#{cid}"
-        boxes.append({'class_id': cid, 'class_name': name, **geom})
+            cid = -1
+        boxes.append({'class_id': cid, 'class_name': label, **geom,
+                      'group_id': row['group_id'], 'description': row['description'],
+                      'difficult': row['difficult'], 'shape_flags': row['shape_flags'],
+                      'attributes': row['attributes'], 'score': row['score']})
     return boxes
 
 
-def build_obb_lines(boxes, img_width, img_height, class_names):
-    """把旋转框列表转成 YOLO OBB TXT 行列表（保存前完整校验）。"""
-    W, H = float(img_width), float(img_height)
+def build_obb_payload(boxes, img_path, save_path, width, height):
+    """把旋转框列表组织成 X-AnyLabeling 旋转框 JSON 字典（保存前完整校验）。"""
+    W, H = float(width), float(height)
     if not (math.isfinite(W) and math.isfinite(H)) or W <= 0 or H <= 0:
         raise ValueError("图片宽高必须是大于 0 的有限数值")
-    if not class_names:
-        raise ValueError("缺少类别表，无法写出 YOLO OBB 类别 ID")
-    lines = []
+
+    shapes = []
     for index, box in enumerate(boxes, 1):
-        name = str(box.get('class_name', '')).strip()
-        if name in class_names:
-            cid = class_names.index(name)
-        else:
-            try:
-                cid = int(box.get('class_id', -1))
-            except (TypeError, ValueError):
-                cid = -1
-        if not 0 <= cid < len(class_names):
-            raise ValueError(
-                f"第 {index} 个旋转框的类别「{name or '未命名'}」不在当前类别表中，请先修正类别")
+        label = str(box.get('class_name', '')).strip()
+        if not label:
+            raise ValueError(f"第 {index} 个旋转框缺少类别名")
         try:
             cx, cy, w, h, angle = (float(box[k]) for k in ('cx', 'cy', 'w', 'h', 'angle'))
         except (KeyError, TypeError, ValueError) as exc:
@@ -307,14 +339,52 @@ def build_obb_lines(boxes, img_width, img_height, class_names):
         if w <= 0 or h <= 0:
             raise ValueError(f"第 {index} 个旋转框宽高必须大于 0")
         corners = rotated_corners(cx, cy, w, h, angle)
-        if _polygon_area(corners) <= 1e-6:
-            raise ValueError(f"第 {index} 个旋转框面积必须大于 0")
-        vals = []
+        points = []
         for x, y in corners:
-            vals.append(max(0.0, min(x / W, 1.0)))
-            vals.append(max(0.0, min(y / H, 1.0)))
-        lines.append(f"{cid} " + " ".join(f"{v:.10g}" for v in vals))
-    return lines
+            x = max(0.0, min(float(x), W))
+            y = max(0.0, min(float(y), H))
+            points.append([round(x, 4), round(y, 4)])
+        if _polygon_area(points) <= 1e-6:
+            raise ValueError(f"第 {index} 个旋转框面积必须大于 0")
+        try:
+            box_from_corners(points)
+        except ValueError as exc:
+            raise ValueError(f"第 {index} 个旋转框角点无效: {exc}") from exc
+        direction = math.atan2(points[1][1] - points[0][1],
+                               points[1][0] - points[0][0]) % (2.0 * math.pi)
+        flags = box.get('shape_flags')
+        if not isinstance(flags, dict):
+            flags = box.get('flags')
+        attributes = box.get('attributes')
+        description = box.get('description')
+        shapes.append({
+            'label': label,
+            'score': box.get('score'),
+            'points': points,
+            'group_id': box.get('group_id'),
+            'description': description if isinstance(description, str) else '',
+            'difficult': bool(box.get('difficult', False)),
+            'shape_type': 'rotation',
+            'flags': dict(flags) if isinstance(flags, dict) else {},
+            'attributes': dict(attributes) if isinstance(attributes, dict) else {},
+            'direction': round(direction, 6),
+        })
+
+    img_path = Path(img_path)
+    save_path = Path(save_path)
+    try:
+        image_path = Path(os.path.relpath(img_path, save_path.parent)).as_posix()
+    except ValueError:
+        image_path = img_path.name
+    return {
+        'version': XANYLABELING_VERSION,
+        'flags': {},
+        'shapes': shapes,
+        'imagePath': image_path,
+        'imageData': None,
+        'imageHeight': int(round(H)),
+        'imageWidth': int(round(W)),
+    }
 
 
 def _atomic_write_text(path, text):
@@ -334,6 +404,13 @@ def _atomic_write_text(path, text):
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def write_obb_json(save_path, boxes, img_path, width, height):
+    """写出 X-AnyLabeling 旋转框 JSON（UTF-8、中文 label 不转义、原子替换）。"""
+    payload = build_obb_payload(boxes, img_path, save_path, width, height)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
+    _atomic_write_text(save_path, text)
 
 
 def _chip_qss(kind, active):
@@ -454,7 +531,7 @@ class RotatedModule:
         classes_layout.addWidget(self.classes_file_edit)
         classes_layout.addWidget(btn_classes)
 
-        format_hint = QLabel("保存为同名 .txt（YOLO OBB 8 点归一化）")
+        format_hint = QLabel("保存为同名 .json（X-AnyLabeling 旋转框 rotation）")
         format_hint.setStyleSheet(f"color: {theme.TEXT_MUTE}; font-size: {theme.FS_MICRO}px;")
         format_hint.setWordWrap(True)
 
@@ -595,7 +672,7 @@ class RotatedModule:
 
         self.btn_save_annot = QPushButton("保存标注")
         self.btn_save_annot.setObjectName("rotated_save")
-        self.btn_save_annot.setToolTip("保存当前图片的旋转框标注为同名 .txt（Ctrl+S）")
+        self.btn_save_annot.setToolTip("保存当前图片的旋转框标注为同名 .json（Ctrl+S）")
         self.btn_save_annot.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         set_variant(self.btn_save_annot, "primary")
         self.btn_save_annot.setEnabled(False)
@@ -877,14 +954,14 @@ class RotatedModule:
 
     @staticmethod
     def _label_path_for(img_path):
-        """定位旋转框 TXT：同目录同名 -> images/labels 兄弟目录。找不到返回 None。"""
-        cand = img_path.with_suffix('.txt')
+        """定位旋转框 JSON：同目录同名 -> images/labels 兄弟目录。找不到返回 None。"""
+        cand = img_path.with_suffix('.json')
         if cand.is_file():
             return cand
         parts = img_path.parts
         if 'images' in parts:
             idx = len(parts) - 1 - parts[::-1].index('images')
-            cand = Path(*parts[:idx], 'labels', *parts[idx + 1:]).with_suffix('.txt')
+            cand = Path(*parts[:idx], 'labels', *parts[idx + 1:]).with_suffix('.json')
             if cand.is_file():
                 return cand
         return None
@@ -924,6 +1001,7 @@ class RotatedModule:
 
         image_list_data = []
         dataset_counts = {}
+        discovered_classes = []
         for img_path in img_files:
             label_path = self._label_path_for(img_path)
             annot_count = 0
@@ -935,13 +1013,12 @@ class RotatedModule:
                     rows = read_obb_annotations(label_path)
                     annot_count = len(rows)
                     has_annot = annot_count > 0
-                    for cid, _corners in rows:
-                        if 0 <= cid < len(self.classes):
-                            nm = self.classes[cid]
-                        else:
-                            nm = f"类#{cid}"
+                    for row in rows:
+                        nm = row['label']
                         label_types.add(nm)
                         dataset_counts[nm] = dataset_counts.get(nm, 0) + 1
+                        if nm not in self.classes and nm not in discovered_classes:
+                            discovered_classes.append(nm)
                 except LabelFormatError as exc:
                     label_error = str(exc)
             image_list_data.append({
@@ -954,6 +1031,8 @@ class RotatedModule:
                 'label_error': label_error,
             })
 
+        for nm in discovered_classes:
+            self._ensure_class(nm)
         self.image_list_data = image_list_data
         self._loaded_dataset_dir = dataset_dir
         self.update_image_list_ui()
@@ -1032,9 +1111,9 @@ class RotatedModule:
         total = len(self.image_list_data)
         found = sum(1 for d in self.image_list_data if d['has_annotation'])
         if total and found == 0:
-            self.status_label.setText(f"YOLO OBB 模式：{total} 张图均未找到 .txt 旋转框标注")
+            self.status_label.setText(f"旋转框 JSON 模式：{total} 张图均未找到 .json 旋转框标注")
         else:
-            self.status_label.setText(f"YOLO OBB 模式：共 {total} 张图，{found} 张有标注")
+            self.status_label.setText(f"旋转框 JSON 模式：共 {total} 张图，{found} 张有标注")
 
     def _sync_current_row(self):
         """把当前图片的旋转框数量 / 已标注状态 / 类别写回列表行。"""
@@ -2050,7 +2129,7 @@ class RotatedModule:
         painter.restore()
 
     # =====================================================================
-    # 保存（YOLO OBB TXT）
+    # 保存（X-AnyLabeling 旋转框 JSON）
     # =====================================================================
 
     def _resolve_save_path(self):
@@ -2061,27 +2140,21 @@ class RotatedModule:
         parts = img_path.parts
         if 'images' in parts:
             idx = len(parts) - 1 - parts[::-1].index('images')
-            return Path(*parts[:idx], 'labels', *parts[idx + 1:]).with_suffix('.txt')
-        return img_path.with_suffix('.txt')
+            return Path(*parts[:idx], 'labels', *parts[idx + 1:]).with_suffix('.json')
+        return img_path.with_suffix('.json')
 
     def save_annotation(self):
-        """保存旋转框为 YOLO OBB TXT；成功返回 True，失败保留当前编辑状态。"""
+        """保存旋转框为 X-AnyLabeling 旋转框 JSON；成功返回 True，失败保留当前编辑状态。"""
         if not self.current_image_path:
             return False
         if self._label_load_error:
             QMessageBox.warning(self.parent, "无法保存",
                                 "原标注未能完整加载，为保护文件已禁止覆盖保存。")
             return False
-        if not self.classes:
-            QMessageBox.warning(
-                self.parent, "缺少类别文件",
-                "旋转框标注使用数字类别索引（YOLO OBB），请先在「类别文件」加载类别列表：\n"
-                "每行一个类别名，行号即 class_id。")
-            return False
         save_path = self._resolve_save_path()
         try:
-            lines = build_obb_lines(self.boxes, self.img_width, self.img_height, self.classes)
-            _atomic_write_text(save_path, '\n'.join(lines) + ('\n' if lines else ''))
+            write_obb_json(save_path, self.boxes, self.current_image_path,
+                           self.img_width, self.img_height)
         except Exception as exc:
             QMessageBox.critical(self.parent, "错误", f"保存失败: {exc}")
             return False

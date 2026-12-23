@@ -236,7 +236,7 @@ core/
 └── theme.py             界面配色与样式
 assets/                  应用图标（app.ico / app.png，由 scripts/make_app_icon.py 生成）、绘图字体
 config/                  本地配置（JSON 不提交到仓库）
-scripts/                 独立的数据处理脚本
+scripts/make_app_icon.py  生成应用图标（assets/app.ico / app.png）
 sfx/launcher.py          单文件版解压和启动
 build_release.py         构建及生成分发包
 YOLOToolBox.spec         PyInstaller 配置
@@ -244,7 +244,7 @@ tests/                   故障回归测试（标准库 unittest + 离屏 Qt）
 docs/CODE_REVIEW.md      审查问题的修复说明与验证范围
 ```
 
-`scripts/` 不参与 GUI 的日常流程。部分脚本含本机路径，并会移动、删除或覆盖文件，运行前应检查路径和处理逻辑，先使用数据副本。
+文档与审查记录见 `docs/CODE_REVIEW.md`。
 
 ### 构建 Windows 版本
 
@@ -259,6 +259,8 @@ python build_release.py --onefile   # 单文件自解压版
 ```
 
 如果使用上文创建的虚拟环境，将 `python` 替换为 `.\.venv\Scripts\python.exe`。
+
+打包默认**剔除 CUDA / cuDNN 运行库（仅 CPU 推理）**：单文件版由约 2 GB 降至约 295 MB，首次解压约 285 MB、约 12 秒；程序未调用 GPU 设备，缺少 CUDA 库时 Ultralytics 自动使用 CPU。若需要 GPU 推理版本，在构建前设置 `$env:YOLOBOX_CUDA = "1"` 后重新打包即可（仅影响打包，源码运行仍用当前环境的 PyTorch）。
 
 | 模式 | 本地产物 | 分发产物 |
 | --- | --- | --- |

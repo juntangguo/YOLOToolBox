@@ -16,6 +16,10 @@
     set YOLOBOX_CONSOLE=1
     python build_release.py
 
+体积（默认 CPU 精简版）：
+    默认在 spec 中剔除 CUDA / cuDNN 运行库，单文件版约 295MB、载荷约 284MB。
+    需要 GPU 推理时先设置 YOLOBOX_CUDA=1 再打包（体积恢复到约 2GB）。
+
 产物：
     文件夹版：dist/YOLOToolBox/                      绿色版本体，双击 YOLOToolBox.exe 运行
              release/YOLOToolBox_win64_<日期>.zip   发给别人的压缩包
@@ -24,7 +28,7 @@
 
 单文件版是怎么做到"启动快"的
 --------------------------------------------------------------
-纯 PyInstaller 单文件 exe 每次启动都要把内置环境（约 770MB / 4700 个文件）
+纯 PyInstaller 单文件 exe 每次启动都要把内置环境（CPU 精简版约 760MB / 4100 个文件）
 解压到 %TEMP%，启动 60~70 秒且每次都重来。这里改成"自解压 + 缓存"：
 
     [ 启动器 exe ][ 载荷 payload.zip ][ 40 字节页脚 ]

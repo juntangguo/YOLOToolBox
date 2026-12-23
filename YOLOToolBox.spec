@@ -123,6 +123,35 @@ a = Analysis(
     optimize=0,
 )
 
+# ---- 精简分发包：默认剔除 CUDA / cuDNN 运行库（CPU 推理）----
+# 应用所有推理调用都不指定 GPU 设备；缺少 CUDA 库时 Ultralytics 自动使用 CPU。
+# 需要 GPU 推理时设置环境变量 YOLOBOX_CUDA=1 重新打包。
+KEEP_CUDA = os.environ.get("YOLOBOX_CUDA", "0") == "1"
+if not KEEP_CUDA:
+    _CUDA_PREFIXES = (
+        "torch/lib/cublas", "torch/lib/cudart", "torch/lib/cudnn",
+        "torch/lib/cufft", "torch/lib/curand", "torch/lib/cusolver",
+        "torch/lib/cusparse", "torch/lib/cupti", "torch/lib/c10_cuda",
+        "torch/lib/caffe2_nvrtc", "torch/lib/torch_cuda", "torch/lib/nv",
+        "nvidia/",
+    )
+
+    def _is_cuda_entry(entry):
+        dest = entry[0].replace("\\", "/").lower()
+        return dest.startswith(_CUDA_PREFIXES)
+
+    _cuda_entries = [entry for entry in a.binaries if _is_cuda_entry(entry)]
+    if _cuda_entries:
+        a.binaries = [entry for entry in a.binaries if not _is_cuda_entry(entry)]
+        _saved = 0
+        for _entry in _cuda_entries:
+            try:
+                _saved += Path(_entry[1]).stat().st_size
+            except OSError:
+                pass
+        print(f"[spec] CPU 精简：剔除 {len(_cuda_entries)} 个 CUDA 运行库"
+              f"（原始约 {_saved / 1048576:.0f} MB）；设 YOLOBOX_CUDA=1 可保留 GPU 支持")
+
 pyz = PYZ(a.pure)
 
 _EXE_COMMON = dict(

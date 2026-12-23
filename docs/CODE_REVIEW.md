@@ -21,7 +21,7 @@
 - **编辑保护与原子保存**：[GUI.py](../GUI.py) 的 `closeEvent()`；[annotation.py](../core/annotation.py) 的 `check_unsaved_changes()`、`load_dataset()`、`load_classes()` 和 `save_annotation()`。标注先写入同目录临时文件，再原子替换，写入失败保留原文件。
 - **推理生命周期与结果保存**：[detection.py](../core/detection.py) 的 `stop_detection()`、图片/视频启动入口和保存方法。按工作线程身份过滤旧信号，统一阻止多个入口并发使用模型。
 - **解压恢复**：[launcher.py](../sfx/launcher.py) 的 `acquire_lock()` 和主流程。缓存检查、reset、解压及创建主进程在同一把锁内执行，等待主进程退出前释放；保留锁文件，由 OS 管理锁的占有与释放，避免删除文件引起的竞争。ZIP 与底层载荷流均显式关闭。
-- **构建与收集**：[build_release.py](../build_release.py) 重新构建 launcher；[02_collect_img_xml.py](../scripts/02_collect_img_xml.py) 按图片/XML 配对移动，第二步失败时回滚图片。
+- **构建与收集**：[build_release.py](../build_release.py) 重新构建 launcher。
 
 ## 补充修复
 
@@ -53,7 +53,6 @@ python -m unittest discover -s tests -t . -v
 | [test_dataset.py](../tests/test_dataset.py) | 检测框格式、非法坐标、扫描与预览一致性 |
 | [test_detection.py](../tests/test_detection.py) | 真实离屏 Qt 与线程、旧回调、推理互斥、结果保存和视频参数 |
 | [test_packaging.py](../tests/test_packaging.py) | Windows 子进程独占锁与强杀恢复、真实 ZIP 重解压、repack 启动器更新 |
-| [test_collector.py](../tests/test_collector.py) | 成对重命名、歧义配对、排除输出目录与移动失败回滚 |
 
 验证结果：**56 项回归全部通过**（同时将 `ResourceWarning` 视为错误）；**30 个 Python 文件语法检查通过**。
 

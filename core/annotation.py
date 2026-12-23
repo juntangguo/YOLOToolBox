@@ -1,3 +1,4 @@
+import copy
 import cv2
 import numpy as np
 import xml.etree.ElementTree as ET
@@ -9,16 +10,18 @@ from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVB
                              QHBoxLayout, QGridLayout, QComboBox, QTableWidget, QTableWidgetItem,
                              QHeaderView, QAbstractItemView, QLabel, QMessageBox, QWidget,
                              QFileDialog, QSizePolicy, QCompleter, QCheckBox, QInputDialog,
-                             QScrollArea, QFrame)
+                             QScrollArea, QFrame, QApplication, QDoubleSpinBox)
 from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer
 from PyQt6.QtGui import (QColor, QImage, QPixmap, QCursor, QPainter, QPen,
-                         QPainterPath)
+                         QPainterPath, QShortcut, QKeySequence)
 from .utils import (cv_img_to_qt, imread_unicode, set_variant, draw_visible_pixmap,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
 from .dataset import (read_txt_objects, read_txt_annotations, read_xml_objects,
                       LabelFormatError, class_color)
+from .history import UndoHistory
+from .predict import DEFAULT_CONF, PredictionError, load_model, predict_boxes
 
 
 # 浏览模式的状态栏提示（工具按钮与 Esc 取消绘制后共用）
@@ -93,6 +96,13 @@ class AnnotationModule:
         self._loaded_dataset_dir = ""
         self._loaded_classes_file = ""
         self._label_load_error = None
+
+        # --- 模型预测小模块 / 撤销（Ctrl+Z）---
+        self.predict_model = None          # 已加载的 YOLO 模型（同一路径复用）
+        self.predict_model_path = ""
+        self._undo = UndoHistory()         # 动作前快照栈
+        self._saved_boxes = []             # 最近一次读入/保存到磁盘的框（判断未保存）
+        self._drag_undo_state = None       # 拖动开始前的框快照（松手有变化才入栈）
 
         # --- 标注格式开关 ---
         # 'xml' = VOC XML（像素坐标，name 写类别名）
@@ -260,6 +270,41 @@ class AnnotationModule:
         cand_layout.addLayout(self.cand_data_grid)
         cand_group.setLayout(cand_layout)
 
+        # 2.8 模型预测小模块：加载模型 -> 预测当前图 -> 写入标签文件
+        predict_group = QGroupBox("模型预测")
+        predict_layout = QVBoxLayout()
+        predict_layout.setSpacing(4)
+
+        self.predict_model_edit = QLineEdit()
+        self.predict_model_edit.setPlaceholderText("选择模型 (.pt)")
+        self.predict_model_edit.setToolTip("预测模型路径；留空点「加载模型」会弹出文件选择框")
+        predict_layout.addWidget(self.predict_model_edit)
+
+        predict_row = QHBoxLayout()
+        predict_row.setContentsMargins(0, 0, 0, 0)
+        predict_row.setSpacing(6)
+        predict_row.addWidget(QLabel("置信度"))
+        self.predict_conf = QDoubleSpinBox()
+        self.predict_conf.setRange(0.01, 0.99)
+        self.predict_conf.setSingleStep(0.05)
+        self.predict_conf.setDecimals(2)
+        self.predict_conf.setValue(DEFAULT_CONF)
+        self.predict_conf.setToolTip("只保留置信度不低于该阈值的预测框")
+        predict_row.addWidget(self.predict_conf, 1)
+
+        self.btn_load_model = QPushButton("加载模型")
+        self.btn_load_model.setToolTip(
+            "选择并加载 YOLO 模型（.pt），加载后立即预测当前图片：\n"
+            "· 预测框显示在图像上，并写入对应的标签文件（VOC XML / YOLO TXT）；\n"
+            "· 同一模型再次点击会复用已加载模型，不会重复加载；\n"
+            "· 与已有框同类别且高度重叠（IoU≥0.85）的结果会自动跳过。")
+        self.btn_load_model.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        set_variant(self.btn_load_model, "primary")
+        self.btn_load_model.clicked.connect(self.load_predict_model)
+        predict_row.addWidget(self.btn_load_model)
+        predict_layout.addLayout(predict_row)
+        predict_group.setLayout(predict_layout)
+
         # 3. 标注工具
         annotate_tools_group = QGroupBox("标注工具")
         annotate_tools_layout = QVBoxLayout()
@@ -318,6 +363,13 @@ class AnnotationModule:
             "开启后鼠标在图像上移动时显示贯穿整幅图像的十字辅助线（labelImg 风格），\n"
             "方便把框边精准对齐虫体边缘。快捷键：C"
         )
+        self.btn_undo = QPushButton("撤销")
+        self.btn_undo.setToolTip("撤销上一次标注动作，回到操作前状态（Ctrl+Z）")
+        self.btn_undo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        set_variant(self.btn_undo, "ghost")
+        self.btn_undo.clicked.connect(self.undo)
+        tools_btn_layout.addWidget(self.btn_undo)
+
         self.btn_crosshair.toggled.connect(self.toggle_crosshair)
         tools_btn_layout.addWidget(self.btn_crosshair)
 
@@ -327,6 +379,7 @@ class AnnotationModule:
         controls_layout.addWidget(dataset_group)
         controls_layout.addWidget(img_list_group)
         controls_layout.addWidget(cand_group)
+        controls_layout.addWidget(predict_group)
         controls_layout.addWidget(annotate_tools_group)
 
         # 左侧容器
@@ -352,6 +405,7 @@ class AnnotationModule:
             left_layout.addWidget(dataset_group)
             left_layout.addWidget(img_list_group)
             left_layout.addWidget(cand_group)
+            left_layout.addWidget(predict_group)
             left_layout.addWidget(annotate_tools_group)
 
         # --- 右侧标注区域 ---
@@ -405,7 +459,7 @@ class AnnotationModule:
             self.status_label.setWordWrap(True)
             self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             self.status_label.setToolTip("W 绘制框，A / D 翻页，1～9 选择候选类别，R 沿用选中框类别。\n"
-                                         "滚轮缩放，右键拖动，双击框修改类别。")
+                                         "Ctrl+Z 撤销上一步，Ctrl+S 保存；滚轮缩放，右键拖动，双击框修改类别。")
             status_layout.addWidget(self.status_label, 1)
             status_layout.setContentsMargins(0, 0, 0, 0)  # 移除布局边距
             
@@ -470,6 +524,12 @@ class AnnotationModule:
                 previous_button.deleteLater()
             status_layout.addWidget(button)
         self._update_img_count()
+
+        # Ctrl+Z 撤销：绑定在图像区上（只有焦点在画布时才触发，不抢下拉框文本编辑的撤销）
+        if not hasattr(self, '_undo_shortcut'):
+            self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self.annotate_image_label)
+            self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            self._undo_shortcut.activated.connect(self.undo)
 
         # 恢复上次的数据集目录 / 类别文件（延迟扫描，避免阻塞窗口首帧）
         self._restore_settings()
@@ -547,6 +607,16 @@ class AnnotationModule:
             self.chk_auto_pick.setChecked(self.auto_pick_class)
             self.chk_auto_pick.blockSignals(False)
 
+        # 预测模型路径与置信度（只恢复文本，不自动加载模型，避免拖慢启动）
+        if hasattr(self, 'predict_model_edit'):
+            self.predict_model_edit.setText(str(s.get("predict_model") or ""))
+        if hasattr(self, 'predict_conf'):
+            try:
+                conf = float(s.get("predict_conf", DEFAULT_CONF))
+            except (TypeError, ValueError):
+                conf = DEFAULT_CONF
+            self.predict_conf.setValue(min(0.99, max(0.01, conf)))
+
         if not s:
             return
         ds = (s.get("dataset_dir") or "").strip()
@@ -596,6 +666,8 @@ class AnnotationModule:
                 "annot_format": self.annot_format,
                 "crosshair": self.crosshair_on,
                 "auto_pick": self.auto_pick_class,
+                "predict_model": self.predict_model_edit.text().strip(),
+                "predict_conf": round(float(self.predict_conf.value()), 2),
                 "last_image": self.current_image_path or "",
             })
         except Exception as e:
@@ -1032,6 +1104,9 @@ class AnnotationModule:
         self.boxes = []
         self.is_modified = False
         self._label_load_error = None
+        self._undo.clear()
+        self._saved_boxes = []
+        self._drag_undo_state = None
         self.current_cv_img = None
         self.btn_save_annot.setEnabled(False)
         self.qt_pixmap = None
@@ -1242,6 +1317,9 @@ class AnnotationModule:
                 QMessageBox.warning(self.parent, "标注无法编辑",
                                     f"{exc}\n为保护原文件，已禁止保存。请修正标注后重新加载。")
 
+        self._undo.clear()                       # 换图后撤销历史只属于上一张图
+        self._saved_boxes = copy.deepcopy(self.boxes)
+        self._drag_undo_state = None
         self.refresh_candidates()   # 框集合变了 -> 本图候选类别跟着刷新
         self.btn_save_annot.setEnabled(not self._label_load_error)
 
@@ -1627,6 +1705,182 @@ class AnnotationModule:
         painter.drawLine(QPointF(x, visible.top()), QPointF(x, visible.bottom()))
         painter.restore()
 
+    # ================= 撤销（Ctrl+Z） =================
+
+    def _snapshot_boxes(self):
+        return copy.deepcopy(self.boxes)
+
+    def _push_undo(self, snapshot=None):
+        """在动作发生前调用：把当前框快照压入撤销栈（最多 60 步）。"""
+        self._undo.push(copy.deepcopy(self.boxes) if snapshot is None else snapshot)
+
+    def _sync_current_row(self):
+        """把当前图片的框数 / 已标注状态 / 类别集合写回左侧列表行。"""
+        row = self.last_selected_row
+        if not (0 <= row < len(self.image_list_data)):
+            return
+        data = self.image_list_data[row]
+        data['annot_count'] = len(self.boxes)
+        data['has_annotation'] = len(self.boxes) > 0
+        data['label_types'] = sorted({str(b.get('class_name', '')) for b in self.boxes
+                                      if b.get('class_name')})
+        item = self.image_list.item(row, 0)
+        if item is not None:
+            types = "、".join(data['label_types']) if data['label_types'] else "无"
+            item.setToolTip(f"{data['name']}\n标注类别：{types}")
+        self.update_image_list_ui_item(row)
+
+    def undo(self):
+        """Ctrl+Z：撤销上一次动作，恢复到动作前的框集合与修改状态。"""
+        snapshot = self._undo.pop()
+        if snapshot is None:
+            self.status_label.setText("没有可撤销的操作")
+            return False
+        self.boxes = copy.deepcopy(snapshot)
+        self.selected_box_index = -1
+        self.resize_handle = None
+        self.moving_box = False
+        self.drag_start_box = None
+        self.drag_start_img = None
+        self._drag_undo_state = None
+        # 与磁盘最近一次读入/保存的框比较，撤销回已保存状态时不再误报未保存
+        self.is_modified = (self.boxes != self._saved_boxes)
+        self.refresh_candidates()
+        self._sync_current_row()
+        self.annotate_image_label.update()
+        self.status_label.setText(f"已撤销上一步操作（Ctrl+Z，剩余 {len(self._undo)} 步）")
+        return True
+
+    # ================= 模型预测（加载模型 -> 预测 -> 写入标签） =================
+
+    def load_predict_model(self):
+        """点击「加载模型」：加载 .pt（同一路径复用模型）并立即预测当前图片。"""
+        if self._label_load_error:
+            QMessageBox.warning(self.parent, "无法预测",
+                                "原标注未能完整加载，为保护文件已禁止预测写入。")
+            return False
+        if self.qt_pixmap is None or not self.current_image_path:
+            QMessageBox.warning(self.parent, "无法预测", "请先加载数据集并打开一张图片")
+            return False
+        path = self.predict_model_edit.text().strip()
+        if not path or not Path(path).is_file():
+            start = path or self.dataset_dir_edit.text().strip() or "."
+            fname, _ = QFileDialog.getOpenFileName(self.parent, "选择预测模型", start,
+                                                   "YOLO 模型 (*.pt)")
+            if not fname:
+                return False
+            path = fname
+            self.predict_model_edit.setText(path)
+        try:
+            if self.predict_model is None or self.predict_model_path != path:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    self.predict_model = load_model(path)
+                    self.predict_model_path = path
+                finally:
+                    QApplication.restoreOverrideCursor()
+            return self.run_prediction()
+        except PredictionError as exc:
+            QMessageBox.warning(self.parent, "模型预测失败", str(exc))
+            self.status_label.setText(f"模型预测失败：{exc}")
+            return False
+
+    def run_prediction(self):
+        """对当前图片推理一次：预测框并入当前标注并直接写入标签文件。"""
+        if self.predict_model is None:
+            self.status_label.setText("请先点「加载模型」")
+            return False
+        if self._label_load_error:
+            QMessageBox.warning(self.parent, "无法预测",
+                                "原标注未能完整加载，为保护文件已禁止预测写入。")
+            return False
+        if self.qt_pixmap is None or not self.current_image_path:
+            return False
+        conf = float(self.predict_conf.value()) if hasattr(self, 'predict_conf') else DEFAULT_CONF
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            predictions = predict_boxes(self.predict_model, self.current_cv_img, conf=conf)
+        except PredictionError as exc:
+            QMessageBox.warning(self.parent, "模型预测失败", str(exc))
+            self.status_label.setText(f"模型预测失败：{exc}")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        added = self.apply_predictions(predictions)
+        if not added:
+            self.status_label.setText(
+                f"模型预测：没有新增框（与已有框重叠，或置信度阈值 {conf:.2f} 过高）")
+            return True
+        saved_name = Path(self.current_image_path).name
+        if self.save_annotation():
+            row = self.last_selected_row
+            if 0 <= row < len(self.image_list_data) and self.image_list_data[row].get('label_path'):
+                saved_name = Path(self.image_list_data[row]['label_path']).name
+            self.status_label.setText(
+                f"模型预测：新增 {added} 个框，已写入 {saved_name}（Ctrl+Z 可撤销）")
+        return True
+
+    @staticmethod
+    def _box_iou(a, b):
+        ax1, ay1, ax2, ay2 = float(a['x1']), float(a['y1']), float(a['x2']), float(a['y2'])
+        bx1, by1, bx2, by2 = float(b['x1']), float(b['y1']), float(b['x2']), float(b['y2'])
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0:
+            return 0.0
+        area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+        area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        union = area_a + area_b - inter
+        return inter / union if union > 0 else 0.0
+
+    def apply_predictions(self, predictions):
+        """把预测框并入当前标注框列表，返回新增数量。
+
+        同类别且与已有框（或同批预测框）IoU≥0.85 视为重复，自动跳过，
+        这样重复点「加载模型」不会叠出一堆同样的框；撤销（Ctrl+Z）可整体撤回。
+        """
+        candidates = []
+        combined = list(self.boxes)
+        for pred in predictions or []:
+            name = str(pred.get('class_name') or '').strip()
+            if not name:
+                continue
+            try:
+                x1 = int(round(max(0.0, min(float(pred['x1']), float(self.img_width)))))
+                y1 = int(round(max(0.0, min(float(pred['y1']), float(self.img_height)))))
+                x2 = int(round(max(0.0, min(float(pred['x2']), float(self.img_width)))))
+                y2 = int(round(max(0.0, min(float(pred['y2']), float(self.img_height)))))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if x2 - x1 <= 2 or y2 - y1 <= 2:
+                continue
+            candidate = {'class_name': name, 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2}
+            duplicate = any(
+                str(b.get('class_name', '')).strip() == name and self._box_iou(candidate, b) >= 0.85
+                for b in combined)
+            if duplicate:
+                continue
+            combined.append(candidate)
+            candidates.append(candidate)
+        if not candidates:
+            return 0
+        self._push_undo()
+        for candidate in candidates:
+            cid = self._ensure_class(candidate['class_name'])
+            self.boxes.append({
+                'class_id': cid,
+                'class_name': candidate['class_name'],
+                'x1': candidate['x1'], 'y1': candidate['y1'],
+                'x2': candidate['x2'], 'y2': candidate['y2'],
+            })
+        self.is_modified = True
+        self.refresh_candidates()
+        self._sync_current_row()
+        self.annotate_image_label.update()
+        return len(candidates)
+
     # ================= 交互事件处理 =================
 
     def on_wheel_event(self, event):
@@ -1678,6 +1932,7 @@ class AnnotationModule:
                     self.resize_handle = handle
                     self.drag_start_img = self.screen_to_img_float(event.position().x(), event.position().y())
                     self.drag_start_box = dict(self.boxes[self.selected_box_index])
+                    self._drag_undo_state = self._snapshot_boxes()
                     return
                 # 2. 点击框内部 -> 选中该框并进入移动
                 idx = self.hit_test_box(event.position().x(), event.position().y())
@@ -1686,6 +1941,7 @@ class AnnotationModule:
                     self.moving_box = True
                     self.drag_start_img = self.screen_to_img_float(event.position().x(), event.position().y())
                     self.drag_start_box = dict(self.boxes[idx])
+                    self._drag_undo_state = self._snapshot_boxes()
                     self.annotate_image_label.update()
                     return
                 # 3. 点击空白处 -> 取消选中，并进入平移
@@ -1815,7 +2071,10 @@ class AnnotationModule:
             self.drag_start_box = None
             self.drag_start_img = None
             if changed:
+                if self._drag_undo_state is not None:
+                    self._push_undo(self._drag_undo_state)
                 self.is_modified = True   # 只挪了位置，候选类别不受影响
+            self._drag_undo_state = None
             self.annotate_image_label.update()
             return
 
@@ -1837,6 +2096,7 @@ class AnnotationModule:
 
             if x2 - x1 > 2 and y2 - y1 > 2: # 忽略极小框
                 cid = self.class_combo.currentIndex()
+                self._push_undo()          # 撤销点：新增框之前
                 self.boxes.append({
                     'class_id': cid,
                     'class_name': self.class_combo.currentText(),
@@ -1844,10 +2104,7 @@ class AnnotationModule:
                 })
                 self.is_modified = True # 标记已修改
                 self.refresh_candidates()   # 新框立刻进入「本图已框」候选
-                # 更新列表显示数量
-                if self.last_selected_row >= 0:
-                    self.image_list_data[self.last_selected_row]['annot_count'] = len(self.boxes)
-                    self.update_image_list_ui_item(self.last_selected_row)
+                self._sync_current_row()    # 更新列表显示数量
             
             self.cancel_drawing()
             self.annotate_image_label.update()
@@ -1871,6 +2128,11 @@ class AnnotationModule:
         key = event.key()
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
         alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+        if ctrl and key == Qt.Key.Key_Z:
+            # 撤销上一次标注动作（按钮 / 图像区快捷键 Ctrl+Z 同入口）
+            self.undo()
+            event.accept()
+            return
         # 数字键：直选候选类别（1~9），比翻下拉框快得多
         txt = event.text()
         if txt and txt.isdigit() and txt != '0' and not ctrl and not alt:
@@ -1954,6 +2216,7 @@ class AnnotationModule:
         box = self.boxes[row]
         if box.get('class_name') == new_name:
             return False
+        self._push_undo()
         box['class_name'] = new_name
         box['class_id'] = self._class_id_of(box)
         self.is_modified = True
@@ -2024,6 +2287,7 @@ class AnnotationModule:
         row = self.selected_box_index
         if row < 0 or row >= len(self.boxes):
             return
+        self._push_undo()
         del self.boxes[row]
         # 维护选中索引
         if self.selected_box_index >= row:
@@ -2040,15 +2304,13 @@ class AnnotationModule:
     def clear_all_boxes(self):
         if not self.boxes: return
         if QMessageBox.question(self.parent, "确认", "确定清空当前图片所有标注？") == QMessageBox.StandardButton.Yes:
+            self._push_undo()
             self.boxes = []
             self.selected_box_index = -1
             self.is_modified = True
             self.refresh_candidates()
+            self._sync_current_row()
             self.annotate_image_label.update()
-            if self.last_selected_row >= 0:
-                self.image_list_data[self.last_selected_row]['annot_count'] = 0
-                self.image_list_data[self.last_selected_row]['has_annotation'] = False
-                self.update_image_list_ui_item(self.last_selected_row)
 
     def _class_id_of(self, box):
         """取框的类别索引：优先按当前类别名在类别表中的位置，否则沿用读入时的原始 id"""
@@ -2175,6 +2437,7 @@ class AnnotationModule:
 
             self.status_label.setText(f"已保存: {save_path.name}")
             self.is_modified = False # 重置修改标记
+            self._saved_boxes = copy.deepcopy(self.boxes)   # 撤销时据此判断是否与磁盘一致
 
             if curr_row >= 0:
                 self.image_list_data[curr_row]['label_path'] = str(save_path)

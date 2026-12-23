@@ -413,5 +413,131 @@ class SegmentationModuleTests(unittest.TestCase):
         self.assertEqual(list(folder.glob('.001.json.*')), [])
 
 
+    # ---------------- 模型预测与撤销（Ctrl+Z） ----------------
+
+    @staticmethod
+    def _fake_model(boxes=None, masks=None, names=None):
+        """最小 YOLO Results 替身：检测结果（boxes）或分割结果（masks）。"""
+        names = names or {0: 'cat', 1: 'dog'}
+        boxes_obj = SimpleNamespace(
+            xyxy=[[b[0], b[1], b[2], b[3]] for b in (boxes or [])],
+            conf=[0.9] * len(boxes or []),
+            cls=[b[4] for b in (boxes or [])],
+        )
+        result = SimpleNamespace(names=names, boxes=boxes_obj,
+                                 masks=SimpleNamespace(xy=masks) if masks is not None else None)
+        from unittest.mock import Mock
+        return Mock(return_value=[result])
+
+    def test_predict_boxes_as_polygons_saved_and_undo(self):
+        folder = self.make_dataset(shape_data=None)
+        self.load_first()
+        module = self.module
+        module.predict_model = self._fake_model(boxes=[(10, 10, 50, 40, 0)])
+        module.predict_model_path = 'fake.pt'
+        module.predict_model_edit.setText('fake.pt')
+        self.assertTrue(module.run_prediction())
+        self.assertEqual(len(module.polygons), 1)
+        self.assertEqual(module.polygons[0]['label'], 'cat')
+        self.assertEqual(len(module.polygons[0]['points']), 4)
+        saved = json.loads((folder / '001.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(saved['shapes']), 1)
+        self.assertEqual(saved['shapes'][0]['shape_type'], 'polygon')
+        self.assertFalse(module.is_modified)
+
+        # 重复预测：同类别且外接框高重叠，自动跳过
+        self.assertTrue(module.run_prediction())
+        self.assertEqual(len(module.polygons), 1)
+
+        # Ctrl+Z 撤销预测：内存清零、标记未保存
+        self.assertTrue(module.undo())
+        self.assertEqual(module.polygons, [])
+        self.assertTrue(module.is_modified)
+        self.assertEqual(len(json.loads((folder / '001.json').read_text(encoding='utf-8'))['shapes']), 1)
+
+    def test_predict_segmentation_masks_uses_mask_contour(self):
+        self.make_dataset(shape_data=None)
+        self.load_first()
+        module = self.module
+        module.predict_model = self._fake_model(
+            boxes=[(10, 10, 90, 80, 0)],
+            masks=[[[10, 10], [90, 10], [50, 80], [10, 10]]])
+        self.assertTrue(module.run_prediction())
+        self.assertEqual(module.polygons[0]['points'], [[10.0, 10.0], [90.0, 10.0], [50.0, 80.0]])
+
+    def test_load_model_button_reuses_loaded_model(self):
+        self.make_dataset(shape_data=None)
+        self.load_first()
+        module = self.module
+        model_file = self.root / 'best.pt'
+        model_file.write_bytes(b'fake')
+        fake = self._fake_model(boxes=[(10, 10, 50, 40, 0)])
+        with patch.object(module, '_file_dialog', return_value=(str(model_file), '')), \
+                patch('core.segmentation.load_model', return_value=fake) as loader:
+            self.assertTrue(module.load_predict_model())
+        loader.assert_called_once_with(str(model_file))
+        self.assertEqual(len(module.polygons), 1)
+        with patch.object(module, '_file_dialog', return_value=(str(model_file), '')), \
+                patch('core.segmentation.load_model', return_value=fake) as loader2:
+            self.assertTrue(module.load_predict_model())
+        loader2.assert_not_called()
+        self.assertEqual(len(module.polygons), 1)
+
+    def test_undo_draw_drag_rename_delete_and_ctrl_z(self):
+        self.make_dataset(shape_data=None)
+        self.load_first()
+        module = self.module
+
+        self.draw_triangle('dog')
+        self.assertEqual(len(module.polygons), 1)
+        self.assertTrue(module.undo())
+        self.assertEqual(module.polygons, [])
+        self.assertFalse(module.is_modified)   # 回到与磁盘一致的初始状态
+
+        module.enable_draw_poly(True)
+        self.draw_triangle('dog')
+        module.enable_draw_poly(False)
+        original = copy.deepcopy(module.polygons[0]['points'])
+
+        # 拖动顶点后撤销
+        module.on_mouse_press(FakeMouse(10, 10))
+        module.on_mouse_move(FakeMouse(20, 25))
+        module.on_mouse_release(FakeMouse(20, 25))
+        self.assertNotEqual(module.polygons[0]['points'], original)
+        self.assertTrue(module.undo())
+        self.assertEqual(module.polygons[0]['points'], original)
+
+        # 改类别后撤销
+        self.assertTrue(module._change_polygon_label(0, 'cat'))
+        self.assertTrue(module.undo())
+        self.assertEqual(module.polygons[0]['label'], 'dog')
+
+        # 删除多边形后 Ctrl+Z 撤销
+        module.selected_poly = 0
+        module.delete_selected()
+        self.assertEqual(module.polygons, [])
+        module.on_key_press(SimpleNamespace(
+            key=lambda: Qt.Key.Key_Z,
+            modifiers=lambda: Qt.KeyboardModifier.ControlModifier,
+            text=lambda: '', accept=lambda: None))
+        self.assertEqual(len(module.polygons), 1)
+        self.assertEqual(module.polygons[0]['label'], 'dog')
+
+        module._undo.clear()
+        self.assertFalse(module.undo())
+        self.assertIn('没有可撤销', module.status_label.text())
+
+    def test_predict_blocked_for_bad_json(self):
+        bad = {'shapes': [{'label': 'a', 'points': [[0, 0], [1, 1]],
+                           'shape_type': 'rectangle'}]}
+        folder = self.make_dataset(shape_data=bad)
+        self.module.image_list.selectRow(0)
+        self.module.load_image_data(0)
+        self.module.predict_model = self._fake_model(boxes=[(10, 10, 50, 40, 0)])
+        self.assertFalse(self.module.run_prediction())
+        self.assertEqual(self.module.polygons, [])
+        self.assertEqual((folder / '001.json').read_text(encoding='utf-8'),
+                         json.dumps(bad, ensure_ascii=False))
+
 if __name__ == '__main__':
     unittest.main()

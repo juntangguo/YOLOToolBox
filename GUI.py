@@ -11,7 +11,7 @@ from PyQt6.QtGui import QColor, QFont, QPalette
 from core.detection import DetectionModule
 from core.annotation import AnnotationModule
 from core.segmentation import SegmentationModule
-from core.dataset import DatasetModule
+from core.rotated import RotatedModule
 from core.utils import ensure_ultralytics_assets
 from core import theme
 
@@ -37,7 +37,7 @@ class YoloSystem(QMainWindow):
         self.detection_module = None
         self.annotation_module = None
         self.segmentation_module = None
-        self.dataset_module = None
+        self.rotated_module = None
 
         # 主容器
         main_widget = QWidget()
@@ -49,16 +49,16 @@ class YoloSystem(QMainWindow):
         self.tabs = QTabWidget()
         main_layout.addWidget(self.tabs)
 
-        # 添加标签页
+        # 添加标签页（原「数据集管理」已移除；旋转框标注为独立标注页）
         self.tab_detect = QWidget()
         self.tab_annotate = QWidget()
         self.tab_segment = QWidget()
-        self.tab_dataset = QWidget()
+        self.tab_rotated = QWidget()
 
         self.tabs.addTab(self.tab_detect, "智能识别")
         self.tabs.addTab(self.tab_annotate, "数据集标注")
         self.tabs.addTab(self.tab_segment, "分割标注")
-        self.tabs.addTab(self.tab_dataset, "数据集管理")
+        self.tabs.addTab(self.tab_rotated, "旋转框标注")
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
         # 初始化各模块
@@ -74,7 +74,7 @@ class YoloSystem(QMainWindow):
         QTimer.singleShot(0, lambda: self._refit_tab_view(index))
 
     def _refit_tab_view(self, index):
-        """按当前页面补做视图适配（0=智能识别, 1=数据集标注, 2=分割标注, 3=数据集管理）"""
+        """按当前页面补做视图适配（0=智能识别, 1=数据集标注, 2=分割标注, 3=旋转框标注）"""
         if index == 1:
             m = self.annotation_module
             if m is not None and hasattr(m, 'refit_view_if_auto'):
@@ -84,10 +84,9 @@ class YoloSystem(QMainWindow):
             if m is not None and hasattr(m, 'refit_view_if_auto'):
                 m.refit_view_if_auto()
         elif index == 3:
-            m = self.dataset_module
-            label = getattr(m, 'preview_label', None) if m is not None else None
-            if label is not None and hasattr(label, 'reapply_auto_view'):
-                label.reapply_auto_view()
+            m = self.rotated_module
+            if m is not None and hasattr(m, 'refit_view_if_auto'):
+                m.refit_view_if_auto()
 
     def init_modules(self):
         """初始化各功能模块"""
@@ -106,9 +105,9 @@ class YoloSystem(QMainWindow):
         self.segmentation_module = SegmentationModule(self)
         self.segmentation_module.init_ui(self.tab_segment)
 
-        # 初始化数据集管理模块
-        self.dataset_module = DatasetModule(self)
-        self.dataset_module.init_ui(self.tab_dataset)
+        # 初始化旋转框标注模块
+        self.rotated_module = RotatedModule(self)
+        self.rotated_module.init_ui(self.tab_rotated)
 
     def closeEvent(self, event):
         """关闭窗口时的处理"""
@@ -121,17 +120,18 @@ class YoloSystem(QMainWindow):
                 and not self.segmentation_module.check_unsaved_changes()):
             event.ignore()
             return
+        if (self.rotated_module is not None
+                and not self.rotated_module.check_unsaved_changes()):
+            event.ignore()
+            return
 
         # 停止检测线程
         if hasattr(self.detection_module, 'stop_detection'):
             self.detection_module.stop_detection(closing=True)
-        
-        # 停止数据集管理线程
-        if hasattr(self.dataset_module, 'stop'):
-            self.dataset_module.stop()
 
         # 保存各页参数（下次启动自动恢复）
-        for module in (self.detection_module, self.annotation_module, self.segmentation_module):
+        for module in (self.detection_module, self.annotation_module,
+                       self.segmentation_module, self.rotated_module):
             if module is not None and hasattr(module, 'save_settings'):
                 try:
                     module.save_settings()

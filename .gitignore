@@ -40,3 +40,6 @@ _overlay_preview.png
 *.swo
 Thumbs.db
 desktop.ini
+
+# ---------------- 测试运行的临时目录 ----------------
+.yolotoolbox-tests-*/

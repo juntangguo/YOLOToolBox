@@ -2,13 +2,13 @@ import copy
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.support import get_app, isolated_settings
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QPoint, QPointF
+from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
 from core.annotation import AnnotationModule
@@ -270,6 +270,111 @@ class AnnotationSafetyTests(unittest.TestCase):
         self.assertTrue(self.module.load_classes(file))
         self.assertEqual(self.module.classes, [f'class{i}' for i in range(12)])
 
+
+    # ---------------- 模型预测与撤销（Ctrl+Z） ----------------
+
+    @staticmethod
+    def _fake_model(boxes):
+        """boxes: [(cls, x1, y1, x2, y2), ...] -> 最小 YOLO Results 替身。"""
+        result = SimpleNamespace(
+            names={0: 'cat', 1: 'dog'},
+            boxes=SimpleNamespace(
+                xyxy=[[b[1], b[2], b[3], b[4]] for b in boxes],
+                conf=[0.9] * len(boxes),
+                cls=[b[0] for b in boxes],
+            ),
+        )
+        return Mock(return_value=[result])
+
+    def test_predict_writes_boxes_to_label_file_and_undo_restores(self):
+        folder = self.make_dataset(fmt='txt', content='', classes=('cat', 'dog'))
+        module = self.module
+        self.assertIsNotNone(module.current_image_path)
+        self.assertEqual(module.boxes, [])
+        module.predict_model = self._fake_model([(0, 10, 20, 40, 60), (1, 50, 10, 90, 50)])
+        module.predict_model_path = 'fake.pt'
+        module.predict_model_edit.setText('fake.pt')
+        self.assertTrue(module.run_prediction())
+        self.assertEqual([b['class_name'] for b in module.boxes], ['cat', 'dog'])
+        label = folder / 'labels/train/001.txt'
+        self.assertEqual(len(read_txt_annotations(label)), 2)
+        self.assertFalse(module.is_modified)
+        self.assertEqual(module.image_list_data[0]['annot_count'], 2)
+
+        # 再次预测：同类别高重叠预测框自动跳过，不会叠出重复框
+        self.assertTrue(module.run_prediction())
+        self.assertEqual(len(module.boxes), 2)
+
+        # Ctrl+Z 撤销整次预测：内存回到空框，文件保持预测后的内容 -> 标记未保存
+        self.assertTrue(module.undo())
+        self.assertEqual(module.boxes, [])
+        self.assertTrue(module.is_modified)
+        self.assertEqual(len(read_txt_annotations(label)), 2)
+        self.assertEqual(module.image_list_data[0]['annot_count'], 0)
+
+    def test_load_model_button_picks_file_and_predicts(self):
+        self.make_dataset(fmt='txt', content='', classes=('cat', 'dog'))
+        model_file = self.root / 'best.pt'
+        model_file.write_bytes(b'fake')
+        fake = self._fake_model([(0, 10, 20, 40, 60)])
+        with patch('core.annotation.QFileDialog.getOpenFileName',
+                   return_value=(str(model_file), '')), \
+                patch('core.annotation.load_model', return_value=fake) as loader:
+            self.assertTrue(self.module.load_predict_model())
+        loader.assert_called_once_with(str(model_file))
+        self.assertEqual(self.module.predict_model_path, str(model_file))
+        self.assertEqual(len(self.module.boxes), 1)
+        # 同一路径再点：复用已加载模型，不重复加载
+        with patch('core.annotation.QFileDialog.getOpenFileName',
+                   return_value=(str(model_file), '')), \
+                patch('core.annotation.load_model', return_value=fake) as loader2:
+            self.assertTrue(self.module.load_predict_model())
+        loader2.assert_not_called()
+        self.assertEqual(len(self.module.boxes), 1)
+
+    def test_undo_delete_change_class_clear_and_ctrl_z(self):
+        self.make_dataset(fmt='txt', content='0 0.25 0.4 0.3 0.4\n1 0.7 0.4 0.2 0.2\n',
+                          classes=('cat', 'dog'))
+        module = self.module
+        self.assertEqual(len(module.boxes), 2)
+
+        module.selected_box_index = 0
+        module.delete_selected_box()
+        self.assertEqual(len(module.boxes), 1)
+        self.assertEqual(module.image_list_data[0]['annot_count'], 1)
+
+        # 键盘 Ctrl+Z 撤销删除，回到与磁盘一致的初始状态
+        module.on_key_press(SimpleNamespace(
+            key=lambda: Qt.Key.Key_Z,
+            modifiers=lambda: Qt.KeyboardModifier.ControlModifier,
+            text=lambda: '', accept=lambda: None))
+        self.assertEqual(len(module.boxes), 2)
+        self.assertFalse(module.is_modified)
+        self.assertEqual(module.image_list_data[0]['annot_count'], 2)
+
+        self.assertTrue(module.change_box_class(0, 'dog'))
+        self.assertTrue(module.undo())
+        self.assertEqual(module.boxes[0]['class_name'], 'cat')
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+            module.clear_all_boxes()
+        self.assertEqual(module.boxes, [])
+        self.assertTrue(module.undo())
+        self.assertEqual(len(module.boxes), 2)
+
+        # 没有历史时撤销给出提示且不报错
+        module._undo.clear()
+        self.assertFalse(module.undo())
+        self.assertIn('没有可撤销', module.status_label.text())
+
+    def test_prediction_blocked_for_invalid_label_file(self):
+        old = '0 0.5 0.5 0.2 0.2\n0 0.1 0.1 0.4 0.1 0.4 0.4 0.1 0.4\n'
+        folder = self.make_dataset(fmt='txt', content=old)
+        module = self.module
+        module.predict_model = self._fake_model([(0, 10, 20, 40, 60)])
+        self.assertFalse(module.load_predict_model())
+        self.assertEqual(module.boxes, [])
+        self.assertEqual((folder / 'labels/train/001.txt').read_text(), old)
 
 if __name__ == '__main__':
     unittest.main()

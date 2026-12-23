@@ -26,13 +26,16 @@ from PyQt6.QtWidgets import (QGroupBox, QFormLayout, QLineEdit, QPushButton, QVB
                              QHBoxLayout, QGridLayout, QComboBox, QTableWidget,
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QLabel,
                              QMessageBox, QWidget, QFileDialog, QSizePolicy, QCompleter,
-                             QCheckBox, QInputDialog, QScrollArea, QFrame)
+                             QCheckBox, QInputDialog, QScrollArea, QFrame, QApplication,
+                             QDoubleSpinBox)
 
 from .utils import (cv_img_to_qt, imread_unicode, set_variant, draw_visible_pixmap,
                     AspectRatioFrame, DEFAULT_IMAGE_RATIO)
 from . import theme
 from .settings import get_section, set_section
 from .dataset import class_color
+from .history import UndoHistory
+from .predict import DEFAULT_CONF, PredictionError, load_model, predict_polygons
 
 
 # ===========================================================================
@@ -286,6 +289,13 @@ class SegmentationModule:
         self._loaded_classes_file = ""
         self._label_load_error = None
 
+        # ---- 模型预测小模块 / 撤销（Ctrl+Z）----
+        self.predict_model = None       # 已加载的 YOLO 模型（同一路径复用）
+        self.predict_model_path = ""
+        self._undo = UndoHistory()      # 动作前多边形快照栈
+        self._saved_polygons = []       # 最近一次读入/保存到磁盘的多边形（判断未保存）
+        self._drag_undo_state = None    # 拖动顶点/整块开始前的快照
+
         # ---- 当前图像 ----
         self.current_cv_img = None
         self.qt_pixmap = None
@@ -435,6 +445,41 @@ class SegmentationModule:
         cand_layout.addLayout(self.cand_data_grid)
         cand_group.setLayout(cand_layout)
 
+        # 3.5 模型预测小模块：加载模型 -> 预测当前图 -> 写入 Labelme JSON
+        predict_group = QGroupBox("模型预测")
+        predict_layout = QVBoxLayout()
+        predict_layout.setSpacing(4)
+
+        self.predict_model_edit = QLineEdit()
+        self.predict_model_edit.setPlaceholderText("选择模型 (.pt)")
+        self.predict_model_edit.setToolTip("预测模型路径；留空点「加载模型」会弹出文件选择框")
+        predict_layout.addWidget(self.predict_model_edit)
+
+        predict_row = QHBoxLayout()
+        predict_row.setContentsMargins(0, 0, 0, 0)
+        predict_row.setSpacing(6)
+        predict_row.addWidget(QLabel("置信度"))
+        self.predict_conf = QDoubleSpinBox()
+        self.predict_conf.setRange(0.01, 0.99)
+        self.predict_conf.setSingleStep(0.05)
+        self.predict_conf.setDecimals(2)
+        self.predict_conf.setValue(DEFAULT_CONF)
+        self.predict_conf.setToolTip("只保留置信度不低于该阈值的预测结果")
+        predict_row.addWidget(self.predict_conf, 1)
+
+        self.btn_load_model = QPushButton("加载模型")
+        self.btn_load_model.setToolTip(
+            "选择并加载 YOLO 模型（.pt），加载后立即预测当前图片：\n"
+            "· 预测结果转为多边形显示在图上，并写入同名 Labelme JSON；\n"
+            "· 分割模型用预测掩码轮廓，检测模型把预测框转成矩形多边形；\n"
+            "· 同一模型再次点击会复用已加载模型；与已有图形重叠的结果自动跳过。")
+        self.btn_load_model.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        set_variant(self.btn_load_model, "primary")
+        self.btn_load_model.clicked.connect(self.load_predict_model)
+        predict_row.addWidget(self.btn_load_model)
+        predict_layout.addLayout(predict_row)
+        predict_group.setLayout(predict_layout)
+
         # 4. 分割工具
         tools_group = QGroupBox("分割工具")
         tools_layout = QVBoxLayout()
@@ -478,11 +523,19 @@ class SegmentationModule:
         set_variant(self.btn_clear_all, "danger")
         self.btn_clear_all.clicked.connect(self.clear_all_polygons)
 
+        self.btn_undo = QPushButton("撤销")
+        self.btn_undo.setToolTip("撤销上一次分割标注动作，回到操作前状态（Ctrl+Z）")
+        self.btn_undo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        set_variant(self.btn_undo, "ghost")
+        self.btn_undo.clicked.connect(self.undo)
+
+        # 四个按钮一行：绘制 / 删除 / 清空 / 撤销（左栏 350px 内紧凑排布）
         row1 = QHBoxLayout()
         row1.setSpacing(6)
         row1.addWidget(self.btn_draw_poly)
         row1.addWidget(self.btn_delete_poly)
         row1.addWidget(self.btn_clear_all)
+        row1.addWidget(self.btn_undo)
         tools_layout.addLayout(row1)
 
         self.btn_undo_point = QPushButton("撤销点")
@@ -527,6 +580,7 @@ class SegmentationModule:
         controls_layout.addWidget(dataset_group)
         controls_layout.addWidget(img_list_group)
         controls_layout.addWidget(cand_group)
+        controls_layout.addWidget(predict_group)
         controls_layout.addWidget(tools_group)
 
         left_widget = QWidget()
@@ -583,7 +637,7 @@ class SegmentationModule:
         self.status_label.setToolTip(
             "W 进入/退出多边形绘制；左键逐点添加；右键 / 双击 / 回车 / 点击首点 闭合；\n"
             "A / D 翻页；1～9 选候选类别；R 沿用选中图形类别；C 十字线；Delete 删除顶点/多边形；\n"
-            "Ctrl+左键 在边线上插点；双击多边形改类别。")
+            "Ctrl+Z 撤销上一步；Ctrl+左键 在边线上插点；双击多边形改类别。")
         status_layout.addWidget(self.status_label, 1)
         right_layout.addLayout(status_layout)
         outer.addWidget(right_widget, 1)
@@ -592,6 +646,11 @@ class SegmentationModule:
         self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), tab_segment)
         self._save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self.save_annotation)
+
+        # Ctrl+Z 撤销：绑定在图像区上（只在画布有焦点时触发，不抢下拉框文本编辑的撤销）
+        self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self.image_label)
+        self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._undo_shortcut.activated.connect(self.undo)
 
         self._refresh_draw_buttons()
         self._update_img_count()
@@ -658,6 +717,15 @@ class SegmentationModule:
             self.chk_auto_pick.blockSignals(True)
             self.chk_auto_pick.setChecked(self.auto_pick_class)
             self.chk_auto_pick.blockSignals(False)
+        # 预测模型路径与置信度（只恢复文本，不自动加载模型）
+        if hasattr(self, 'predict_model_edit'):
+            self.predict_model_edit.setText(str(s.get("predict_model") or ""))
+        if hasattr(self, 'predict_conf'):
+            try:
+                conf = float(s.get("predict_conf", DEFAULT_CONF))
+            except (TypeError, ValueError):
+                conf = DEFAULT_CONF
+            self.predict_conf.setValue(min(0.99, max(0.01, conf)))
         if not s:
             return
         ds = (s.get("dataset_dir") or "").strip()
@@ -702,6 +770,8 @@ class SegmentationModule:
                 "classes_file": self.classes_file_edit.text(),
                 "crosshair": self.crosshair_on,
                 "auto_pick": self.auto_pick_class,
+                "predict_model": self.predict_model_edit.text().strip(),
+                "predict_conf": round(float(self.predict_conf.value()), 2),
                 "last_image": self.current_image_path or "",
             })
         except Exception as exc:
@@ -894,6 +964,9 @@ class SegmentationModule:
         self.polygons = []
         self.is_modified = False
         self._label_load_error = None
+        self._undo.clear()
+        self._saved_polygons = []
+        self._drag_undo_state = None
         self.current_cv_img = None
         self.btn_save_annot.setEnabled(False)
         self.qt_pixmap = None
@@ -1176,6 +1249,9 @@ class SegmentationModule:
                 for poly in polygons:
                     self._ensure_class(poly['label'])
 
+        self._undo.clear()                        # 撤销历史仅属于当前图片
+        self._saved_polygons = copy.deepcopy(self.polygons)
+        self._drag_undo_state = None
         self.refresh_candidates()
         self.btn_save_annot.setEnabled(not self._label_load_error)
         picked = self._auto_pick_for_image()
@@ -1498,6 +1574,7 @@ class SegmentationModule:
             QMessageBox.warning(self.parent, "缺少类别", "请先在「目标类别」中选择或输入类别名")
             return False
         self._ensure_class(label)
+        self._push_undo()                          # 撤销点：新增多边形之前
         self.polygons.append({
             'label': label,
             'points': points,
@@ -1522,6 +1599,7 @@ class SegmentationModule:
             if 0 <= pi < len(self.polygons):
                 points = self.polygons[pi]['points']
                 if len(points) > 3:
+                    self._push_undo()              # 撤销点：删除顶点之前
                     del points[vi]
                     self.selected_vertex = None
                     self.is_modified = True
@@ -1536,6 +1614,7 @@ class SegmentationModule:
         if 0 <= self.selected_poly < len(self.polygons):
             idx = self.selected_poly
             label = self.polygons[idx].get('label', '')
+            self._push_undo()                      # 撤销点：删除整个多边形之前
             del self.polygons[idx]
             self.selected_poly = min(idx, len(self.polygons) - 1) if self.polygons else -1
             self.selected_vertex = None
@@ -1554,6 +1633,7 @@ class SegmentationModule:
             return
         if QMessageBox.question(self.parent, "确认", "确定清空当前图片所有分割多边形？") \
                 == QMessageBox.StandardButton.Yes:
+            self._push_undo()                      # 撤销点：清空之前
             self.polygons = []
             self.selected_poly = -1
             self.selected_vertex = None
@@ -1572,6 +1652,7 @@ class SegmentationModule:
         if poly.get('label') == new_label:
             return False
         self._ensure_class(new_label)
+        self._push_undo()                          # 撤销点：改类别之前
         poly['label'] = new_label
         self.is_modified = True
         self.refresh_candidates()
@@ -1645,6 +1726,7 @@ class SegmentationModule:
                 x1, y1 = points[insert_idx - 1]
                 x2, y2 = points[insert_idx % len(points)]
                 qx, qy, _t = project_on_segment(ix, iy, x1, y1, x2, y2)
+                self._push_undo()                  # 撤销点：插入顶点之前
                 points.insert(insert_idx, [qx, qy])
                 self.selected_poly = pi
                 self.selected_vertex = (pi, insert_idx)
@@ -1662,6 +1744,7 @@ class SegmentationModule:
             self.drag_kind = 'vertex'
             self.drag_start_img = self.screen_to_img_float(pos.x(), pos.y())
             self.drag_start_points = copy.deepcopy(self.polygons[pi]['points'])
+            self._drag_undo_state = copy.deepcopy(self.polygons)
             self._refresh_draw_buttons()
             self.image_label.update()
             return
@@ -1673,6 +1756,7 @@ class SegmentationModule:
             self.drag_kind = 'polygon'
             self.drag_start_img = self.screen_to_img_float(pos.x(), pos.y())
             self.drag_start_points = copy.deepcopy(self.polygons[poly_idx]['points'])
+            self._drag_undo_state = copy.deepcopy(self.polygons)
             self._refresh_draw_buttons()
             self.image_label.update()
             return
@@ -1803,11 +1887,14 @@ class SegmentationModule:
                 changed = not self._points_equal(self.drag_start_points,
                                                  self.polygons[pi]['points'])
             if changed:
+                if self._drag_undo_state is not None:
+                    self._push_undo(self._drag_undo_state)
                 self.is_modified = True
                 self._refresh_draw_buttons()
             self.drag_kind = None
             self.drag_start_img = None
             self.drag_start_points = None
+            self._drag_undo_state = None
             self.image_label.update()
             self._update_hover_cursor(event.position())
 
@@ -1842,6 +1929,12 @@ class SegmentationModule:
         # Ctrl+S 保存（同时有页面级 QShortcut 兜底）
         if ctrl and key == Qt.Key.Key_S:
             self.save_annotation()
+            event.accept()
+            return
+
+        # Ctrl+Z 撤销上一次分割标注动作
+        if ctrl and key == Qt.Key.Key_Z:
+            self.undo()
             event.accept()
             return
 
@@ -2098,6 +2191,176 @@ class SegmentationModule:
         painter.restore()
 
     # =====================================================================
+    # 撤销（Ctrl+Z）
+    # =====================================================================
+
+    def _push_undo(self, snapshot=None):
+        """在动作发生前调用：把当前多边形列表压入撤销栈（最多 60 步）。"""
+        self._undo.push(copy.deepcopy(self.polygons) if snapshot is None else snapshot)
+
+    def undo(self):
+        """Ctrl+Z：撤销上一次分割标注动作，恢复动作前的多边形与修改状态。"""
+        snapshot = self._undo.pop()
+        if snapshot is None:
+            self.status_label.setText("没有可撤销的操作")
+            return False
+        self.polygons = copy.deepcopy(snapshot)
+        self.selected_poly = -1
+        self.selected_vertex = None
+        self.drag_kind = None
+        self.drag_start_img = None
+        self.drag_start_points = None
+        self._drag_undo_state = None
+        # 与磁盘最近一次读入/保存的内容比较，撤销回已保存状态时不再误报未保存
+        self.is_modified = (self.polygons != self._saved_polygons)
+        self.refresh_candidates()
+        self._sync_list_row()
+        self._refresh_draw_buttons()
+        self.image_label.update()
+        self.status_label.setText(f"已撤销上一步操作（Ctrl+Z，剩余 {len(self._undo)} 步）")
+        return True
+
+    # =====================================================================
+    # 模型预测（加载模型 -> 预测 -> 写入 Labelme JSON）
+    # =====================================================================
+
+    def load_predict_model(self):
+        """点击「加载模型」：加载 .pt（同一路径复用模型）并立即预测当前图片。"""
+        if self._label_load_error:
+            QMessageBox.warning(self.parent, "无法预测",
+                                "原标注未能完整加载，为保护文件已禁止预测写入。")
+            return False
+        if self.qt_pixmap is None or not self.current_image_path:
+            QMessageBox.warning(self.parent, "无法预测", "请先加载数据集并打开一张图片")
+            return False
+        path = self.predict_model_edit.text().strip()
+        if not path or not Path(path).is_file():
+            start = path or self.dataset_dir_edit.text().strip() or "."
+            fname, _ = self._file_dialog(self.parent, "选择预测模型", start, "YOLO 模型 (*.pt)")
+            if not fname:
+                return False
+            path = fname
+            self.predict_model_edit.setText(path)
+        try:
+            if self.predict_model is None or self.predict_model_path != path:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    self.predict_model = load_model(path)
+                    self.predict_model_path = path
+                finally:
+                    QApplication.restoreOverrideCursor()
+            return self.run_prediction()
+        except PredictionError as exc:
+            QMessageBox.warning(self.parent, "模型预测失败", str(exc))
+            self.status_label.setText(f"模型预测失败：{exc}")
+            return False
+
+    def run_prediction(self):
+        """对当前图片推理一次：预测多边形并入当前标注并写入 Labelme JSON。"""
+        if self.predict_model is None:
+            self.status_label.setText("请先点「加载模型」")
+            return False
+        if self._label_load_error:
+            QMessageBox.warning(self.parent, "无法预测",
+                                "原标注未能完整加载，为保护文件已禁止预测写入。")
+            return False
+        if self.qt_pixmap is None or not self.current_image_path:
+            return False
+        conf = float(self.predict_conf.value()) if hasattr(self, 'predict_conf') else DEFAULT_CONF
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            predictions = predict_polygons(self.predict_model, self.current_cv_img, conf=conf)
+        except PredictionError as exc:
+            QMessageBox.warning(self.parent, "模型预测失败", str(exc))
+            self.status_label.setText(f"模型预测失败：{exc}")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        added = self.apply_predictions(predictions)
+        if not added:
+            self.status_label.setText(
+                f"模型预测：没有新增多边形（与已有图形重叠，或置信度阈值 {conf:.2f} 过高）")
+            return True
+        if self.save_annotation():
+            row = self.last_selected_row
+            saved_name = Path(self.current_image_path).with_suffix('.json').name
+            if 0 <= row < len(self.image_list_data) and self.image_list_data[row].get('label_path'):
+                saved_name = Path(self.image_list_data[row]['label_path']).name
+            self.status_label.setText(
+                f"模型预测：新增 {added} 个多边形，已写入 {saved_name}（Ctrl+Z 可撤销）")
+        return True
+
+    @staticmethod
+    def _points_bbox(points):
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    @classmethod
+    def _bbox_iou_from_points(cls, points_a, points_b):
+        ax1, ay1, ax2, ay2 = cls._points_bbox(points_a)
+        bx1, by1, bx2, by2 = cls._points_bbox(points_b)
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0:
+            return 0.0
+        area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+        area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        union = area_a + area_b - inter
+        return inter / union if union > 0 else 0.0
+
+    def apply_predictions(self, predictions):
+        """把预测多边形并入当前列表，返回新增数量。
+
+        同类别且外接框 IoU≥0.85 的视为重复并跳过；Ctrl+Z 可整体撤回。
+        """
+        candidates = []
+        combined = list(self.polygons)
+        for pred in predictions or []:
+            label = str(pred.get('label') or '').strip()
+            if not label:
+                continue
+            raw_points = pred.get('points') or []
+            points = []
+            for pt in raw_points:
+                try:
+                    x = max(0.0, min(float(pt[0]), float(self.img_width)))
+                    y = max(0.0, min(float(pt[1]), float(self.img_height)))
+                except (TypeError, ValueError, IndexError):
+                    continue
+                points.append([x, y])
+            points = _clean_polygon_points(points)
+            if len(points) < 3 or polygon_area(points) <= 1e-6:
+                continue
+            duplicate = any(
+                str(poly.get('label', '')).strip() == label
+                and self._bbox_iou_from_points(points, poly.get('points', [])) >= 0.85
+                for poly in combined if len(poly.get('points', [])) >= 3)
+            if duplicate:
+                continue
+            combined.append({'label': label, 'points': points})
+            candidates.append({'label': label, 'points': points})
+        if not candidates:
+            return 0
+        self._push_undo()
+        for candidate in candidates:
+            self._ensure_class(candidate['label'])
+            self.polygons.append({
+                'label': candidate['label'],
+                'points': candidate['points'],
+                'group_id': None,
+                'shape_flags': {},
+            })
+        self.is_modified = True
+        self.refresh_candidates()
+        self._sync_list_row()
+        self._refresh_draw_buttons()
+        self.image_label.update()
+        return len(candidates)
+
+    # =====================================================================
     # 保存
     # =====================================================================
 
@@ -2128,6 +2391,7 @@ class SegmentationModule:
             return False
 
         self.is_modified = False
+        self._saved_polygons = copy.deepcopy(self.polygons)  # 撤销时据此判断是否与磁盘一致
         self.status_label.setText(f"已保存: {save_path.name}")
         row = self.last_selected_row
         if 0 <= row < len(self.image_list_data):

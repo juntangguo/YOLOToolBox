@@ -19,14 +19,19 @@ class WindowCloseTests(unittest.TestCase):
             self.window = YoloSystem()
         self.window.annotation_module = Mock()
         self.window.annotation_module.check_unsaved_changes.return_value = True
+        self.window.segmentation_module = Mock()
+        self.window.segmentation_module.check_unsaved_changes.return_value = True
+        self.window.rotated_module = Mock()
+        self.window.rotated_module.check_unsaved_changes.return_value = True
         self.window.detection_module = Mock()
-        self.window.dataset_module = Mock()
         self.window.show()
         self.app.processEvents()
         self.addCleanup(self.dispose_window)
 
     def dispose_window(self):
         self.window.annotation_module.check_unsaved_changes.return_value = True
+        self.window.segmentation_module.check_unsaved_changes.return_value = True
+        self.window.rotated_module.check_unsaved_changes.return_value = True
         self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
@@ -36,7 +41,15 @@ class WindowCloseTests(unittest.TestCase):
         self.assertFalse(self.window.close())
         self.assertTrue(self.window.isVisible())
         self.window.detection_module.stop_detection.assert_not_called()
-        self.window.dataset_module.stop.assert_not_called()
+        self.window.annotation_module.save_settings.assert_not_called()
+        self.window.rotated_module.save_settings.assert_not_called()
+
+    def test_cancel_rotated_unsaved_keeps_window_and_stops_nothing(self):
+        self.window.rotated_module.check_unsaved_changes.return_value = False
+        self.assertFalse(self.window.close())
+        self.assertTrue(self.window.isVisible())
+        self.window.detection_module.stop_detection.assert_not_called()
+        self.window.rotated_module.save_settings.assert_not_called()
         self.window.annotation_module.save_settings.assert_not_called()
 
     def test_accepted_close_finishes_inference_before_closing(self):
@@ -49,8 +62,9 @@ class WindowCloseTests(unittest.TestCase):
         self.assertFalse(self.window.isVisible())
         self.assertEqual(operations[:2],
                          ['check edits', ('stop inference', {'closing': True})])
-        self.window.dataset_module.stop.assert_called_once()
         self.window.annotation_module.save_settings.assert_called_once()
+        self.window.rotated_module.save_settings.assert_called_once()
+        self.assertFalse(hasattr(self.window, 'dataset_module'))
 
 
 class SelftestTests(unittest.TestCase):
@@ -61,7 +75,7 @@ class SelftestTests(unittest.TestCase):
     @staticmethod
     def make_window(model):
         window = Mock()
-        window.tabs.count.return_value = 3
+        window.tabs.count.return_value = 4
         window.detection_module = SimpleNamespace(model=model, model_path='test.pt')
         return window
 

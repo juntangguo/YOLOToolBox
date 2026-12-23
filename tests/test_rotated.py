@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import QInputDialog, QMessageBox, QWidget
 
 from core.history import UndoHistory
 from core.rotated import (
-    ROTATE_COARSE, ROTATE_FINE, RotatedModule,
+    ROTATE_LARGE, ROTATE_SMALL, RotatedModule,
     box_corners, box_from_corners, build_obb_lines, constrain_rotated_box,
     handle_local_points, local_to_world, normalize_angle, point_in_box,
     read_obb_annotations, read_obb_objects, resize_rotated_box, rotated_corners,
@@ -310,16 +310,17 @@ class RotatedModuleTests(unittest.TestCase):
         self.assertTrue(module.is_modified)
         self.assertEqual(module.image_list_data[0]['annot_count'], 1)
 
-        # Z 逆时针 1°，X 顺时针 1°，C 逆时针 90°，V 顺时针 90°
+        # 小幅度 1°、大幅度 5°：Z 逆时针 5°，X 逆时针 1°，C 顺时针 1°，V 顺时针 5°
+        self.assertEqual(ROTATE_SMALL, 1.0)
+        self.assertEqual(ROTATE_LARGE, 5.0)
         self.press_key(Qt.Key.Key_Z)
-        self.assertAlmostEqual(module.boxes[0]['angle'], -ROTATE_FINE)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -5.0)
         self.press_key(Qt.Key.Key_X)
-        self.assertAlmostEqual(module.boxes[0]['angle'], 0)
-        self.assertAlmostEqual(ROTATE_COARSE, 90.0)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -6.0)
         self.press_key(Qt.Key.Key_C)
-        self.assertAlmostEqual(module.boxes[0]['angle'], -90)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -5.0)
         self.press_key(Qt.Key.Key_V)
-        self.assertAlmostEqual(module.boxes[0]['angle'], 0)
+        self.assertAlmostEqual(module.boxes[0]['angle'], 0.0)
         self.assertTrue(module.btn_crosshair.isChecked())  # 选中框时 C 不切十字线
 
         # 未选中框时 C 仍是十字线开关，H 始终可开关十字线
@@ -338,7 +339,7 @@ class RotatedModuleTests(unittest.TestCase):
 
         # 未选中框按旋转键只提示，不修改框
         before = copy.deepcopy(module.boxes)
-        self.assertFalse(module.rotate_selected(ROTATE_FINE))
+        self.assertFalse(module.rotate_selected(ROTATE_SMALL))
         self.assertEqual(module.boxes, before)
         self.assertIn('先点选', module.status_label.text())
 
@@ -390,11 +391,11 @@ class RotatedModuleTests(unittest.TestCase):
         # 旋转 2 步 -> 撤销 2 步回到 0°，并恢复未修改
         module.selected_box_index = 0
         self.press_key(Qt.Key.Key_Z)
-        self.assertAlmostEqual(module.boxes[0]['angle'], -1)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -5)
         self.press_key(Qt.Key.Key_Z)
-        self.assertAlmostEqual(module.boxes[0]['angle'], -2)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -10)
         self.assertTrue(module.undo())
-        self.assertAlmostEqual(module.boxes[0]['angle'], -1)
+        self.assertAlmostEqual(module.boxes[0]['angle'], -5)
         self.assertTrue(module.undo())
         self.assertAlmostEqual(module.boxes[0]['angle'], 0)
         self.assertFalse(module.is_modified)

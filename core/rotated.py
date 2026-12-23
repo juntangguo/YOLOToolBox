@@ -7,10 +7,10 @@
 - 快捷键保持与标注页一致：W 绘制、A / D 翻页、1～9 选候选类别、R 沿用
   选中框类别、Delete 删除、双击改类别、Ctrl+S 保存、Esc 取消/取消选中、
   滚轮缩放 / 右键平移 / 适应窗口 / 1:1 / 十字线；
-- 新增旋转快捷键（选中旋转框后）：
-      Z  逆时针旋转 1°       X  顺时针旋转 1°
-      C  逆时针旋转 90°      V  顺时针旋转 90°
-  说明：C 在本页既是旋转键也是原「十字线」键——**选中了框时旋转 90°**，
+- 新增旋转快捷键（选中旋转框后，小角度 1°、大角度 5°）：
+      Z  逆时针旋转 5°（大幅度）    X  逆时针旋转 1°（小幅度）
+      C  顺时针旋转 1°（小幅度）    V  顺时针旋转 5°（大幅度）
+  说明：C 在本页既是旋转键也是原「十字线」键——**选中了框时顺时针旋转 1°**，
   未选中任何框时保持原习惯开关十字线；H 始终可开关十字线；
 - 编辑：左键拖动框移动、拖动 8 个手柄在旋转后的局部坐标系缩放、
   Delete 删除、双击改类别；
@@ -53,8 +53,8 @@ LEFT_COL_W = 350
 STATUS_BROWSE = "浏览模式"
 FIT_CACHE_MAX_PIXELS = 8_000_000
 HANDLE_SIZE = 8           # 选中框 8 个缩放手柄的屏幕像素尺寸
-ROTATE_FINE = 1.0         # Z / X 微调角度（度）
-ROTATE_COARSE = 90.0      # C / V 粗调角度（度）
+ROTATE_SMALL = 1.0        # 小幅旋转（度）：X 逆时针 / C 顺时针
+ROTATE_LARGE = 5.0        # 大幅旋转（度）：Z 逆时针 / V 顺时针
 
 
 def normalize_angle(angle):
@@ -549,7 +549,8 @@ class RotatedModule:
         self.btn_draw_box.setToolTip(
             "进入/退出绘制模式，快捷键：W\n"
             "进入后按住左键拖出矩形框（初始角度 0°），松开即选中该框，\n"
-            "随后可用 Z / X / C / V 旋转。")
+            "随后可用 Z / X / C / V 旋转（Z 逆时针 5°、X 逆时针 1°、\n"
+            "C 顺时针 1°、V 顺时针 5°）。")
         self.btn_draw_box.clicked.connect(self.enable_draw_box)
 
         self.btn_crosshair = QPushButton("十字线")
@@ -558,7 +559,7 @@ class RotatedModule:
         self.btn_crosshair.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_crosshair.setToolTip(
             "贯穿整幅图像的十字辅助线（对齐虫体边缘）。快捷键：H；\n"
-            "未选中旋转框时按 C 也可开关（选中框时 C 为逆时针旋转 90°）。")
+            "未选中旋转框时按 C 也可开关（选中框时 C 为顺时针旋转 1°）。")
         self.btn_crosshair.toggled.connect(self.toggle_crosshair)
 
         tool_row1 = QHBoxLayout()
@@ -603,8 +604,9 @@ class RotatedModule:
 
         # 旋转快捷键注释（界面上明确标出 Z/X/C/V 与 C 的双重语义）
         rotate_hint = QLabel(
-            "旋转快捷键（先点选旋转框）：\n"
-            "Z 逆时针 1° · X 顺时针 1° · C 逆时针 90° · V 顺时针 90°\n"
+            "旋转快捷键（先点选旋转框，小幅度 1°、大幅度 5°）：\n"
+            "Z 逆时针 5°（大幅） · X 逆时针 1°（小幅）\n"
+            "C 顺时针 1°（小幅） · V 顺时针 5°（大幅）\n"
             "未选中框时 C 仍为十字线开关（H 始终可开关十字线）")
         rotate_hint.setWordWrap(True)
         rotate_hint.setStyleSheet(f"color: {theme.TEXT_MUTE}; font-size: {theme.FS_MICRO}px;")
@@ -668,7 +670,7 @@ class RotatedModule:
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setToolTip(
             "W 绘制旋转框；点选后拖动移动、拖 8 个手柄缩放、双击改类别、Delete 删除；\n"
-            "旋转：Z 逆时针 1°，X 顺时针 1°，C 逆时针 90°，V 顺时针 90°；\n"
+            "旋转：Z 逆时针 5°，X 逆时针 1°，C 顺时针 1°，V 顺时针 5°；\n"
             "C 未选中框时为十字线（H 始终可开关）；A / D 翻页；1～9 候选类别；R 沿用类别；\n"
             "Ctrl+Z 撤销；Ctrl+S 保存；滚轮缩放；右键拖动平移。")
         status_layout.addWidget(self.status_label, 1)
@@ -1501,8 +1503,8 @@ class RotatedModule:
     def rotate_selected(self, delta_deg):
         """旋转选中的旋转框。
 
-        Z = -1°（逆时针微调）、X = +1°（顺时针微调）、
-        C = -90°（逆时针粗调）、V = +90°（顺时针粗调）。
+        Z = -5°（逆时针大幅旋转）、X = -1°（逆时针小幅度微调）、
+        C = +1°（顺时针小幅度微调）、V = +5°（顺时针大幅旋转）。
         旋转后做图像边界约束（必要时等比缩小并夹住中心）。
         """
         idx = self.selected_box_index
@@ -1521,7 +1523,7 @@ class RotatedModule:
         self.image_label.update()
         self.status_label.setText(
             f"已旋转「{box.get('class_name', '')}」→ {box['angle']:.1f}°"
-            f"（Z 逆时针 1° · X 顺时针 1° · C 逆时针 90° · V 顺时针 90° · Ctrl+Z 撤销）")
+            f"（Z 逆时针 5° · X 逆时针 1° · C 顺时针 1° · V 顺时针 5° · Ctrl+Z 撤销）")
         return True
 
     def _push_undo(self, snapshot=None):
@@ -1868,17 +1870,17 @@ class RotatedModule:
                 event.accept()
                 return
             if key == Qt.Key.Key_Z:
-                self.rotate_selected(-ROTATE_FINE)      # 逆时针 1°
+                self.rotate_selected(-ROTATE_LARGE)     # 逆时针 5°（大幅）
             elif key == Qt.Key.Key_X:
-                self.rotate_selected(ROTATE_FINE)       # 顺时针 1°
+                self.rotate_selected(-ROTATE_SMALL)     # 逆时针 1°（小幅）
             elif key == Qt.Key.Key_C:
-                # C 的双重语义：选中框时逆时针旋转 90°；未选中框时保持「十字线」开关
+                # C 的双重语义：选中框时顺时针旋转 1°；未选中框时保持「十字线」开关
                 if 0 <= self.selected_box_index < len(self.boxes):
-                    self.rotate_selected(-ROTATE_COARSE)
+                    self.rotate_selected(ROTATE_SMALL)
                 else:
                     self.btn_crosshair.setChecked(not self.btn_crosshair.isChecked())
             else:  # V
-                self.rotate_selected(ROTATE_COARSE)     # 顺时针 90°
+                self.rotate_selected(ROTATE_LARGE)      # 顺时针 5°（大幅）
             event.accept()
             return
         if key == Qt.Key.Key_H:

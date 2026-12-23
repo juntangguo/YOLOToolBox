@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPalette
+from PyQt6.QtGui import QColor, QFont, QIcon, QPalette
 
 # 导入自定义模块
 from core.detection import DetectionModule
@@ -22,11 +22,23 @@ from core import theme
 STYLESHEET = theme.stylesheet()
 
 
+def app_icon():
+    """应用图标：优先多尺寸 ICO（任务栏 / 窗口清晰），读取失败时回退 PNG。"""
+    from core.settings import app_resource
+    for name in ("assets/app.ico", "assets/app.png"):
+        path = app_resource(name)
+        if path:
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
 
 class YoloSystem(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("YOLO 工作台")
+        self.setWindowIcon(app_icon())
         self.setGeometry(100, 100, 1300, 850)
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Window, QColor(theme.BG))
@@ -183,6 +195,7 @@ def run_selftest(out_file):
         app = QApplication.instance() or QApplication(sys.argv)
         window = YoloSystem()
         lines.append(f"tabs         = {window.tabs.count()}")
+        lines.append(f"window_icon  = {'OK' if not window.windowIcon().isNull() else 'MISSING'}")
         lines.append(f"model_path   = {window.detection_module.model_path}")
         lines.append(f"model_loaded = {window.detection_module.model is not None}")
 
@@ -232,6 +245,7 @@ if __name__ == "__main__":
 
     try:
         app = QApplication(sys.argv)
+        app.setWindowIcon(app_icon())
         font = QFont("Microsoft YaHei", 10)
         app.setFont(font)
         window = YoloSystem()

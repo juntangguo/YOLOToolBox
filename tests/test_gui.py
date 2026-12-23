@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from tests.support import get_app, isolated_settings
 
 import numpy as np
-from GUI import YoloSystem, run_selftest
+from GUI import YoloSystem, app_icon, run_selftest
 
 
 class WindowCloseTests(unittest.TestCase):
@@ -35,6 +35,10 @@ class WindowCloseTests(unittest.TestCase):
         self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
+
+    def test_window_uses_app_icon(self):
+        self.assertFalse(app_icon().isNull())
+        self.assertFalse(self.window.windowIcon().isNull())
 
     def test_cancel_or_failed_save_keeps_window_and_workers_running(self):
         self.window.annotation_module.check_unsaved_changes.return_value = False

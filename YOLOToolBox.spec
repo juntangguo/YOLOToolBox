@@ -40,7 +40,13 @@ if model.exists():
 else:
     print("[spec] 警告：未找到 yolov8n.pt，内置模型将缺失")
 
-# 1.5) ultralytics 画框字体：默认由 ultralytics 联网下载，
+# 1.5) 应用图标：窗口运行时图标（exe 图标由 EXE(icon=...) 写入）
+for icon_name in ("app.ico", "app.png"):
+    icon_file = PROJ / "assets" / icon_name
+    if icon_file.exists():
+        datas.append((str(icon_file), "assets"))
+
+# 1.6) ultralytics 画框字体：默认由 ultralytics 联网下载，
 #      必须随包分发，否则目标机器没网时画不出识别结果
 font_dir = PROJ / "assets" / "fonts"
 if font_dir.is_dir():
